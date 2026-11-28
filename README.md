@@ -5,7 +5,7 @@
 
 [![Python](https://img.shields.io/badge/python-3.10%2B-blue)](https://www.python.org/)
 [![CI](https://github.com/nateS670/permtrim/actions/workflows/ci.yml/badge.svg)](https://github.com/nateS670/permtrim/actions/workflows/ci.yml)
-[![Tests](https://img.shields.io/badge/tests-194%20passed-brightgreen)](https://github.com/nateS670/permtrim/actions/workflows/ci.yml)
+[![Tests](https://img.shields.io/badge/tests-203%20passed-brightgreen)](https://github.com/nateS670/permtrim/actions/workflows/ci.yml)
 [![Code style: ruff](https://img.shields.io/badge/code%20style-ruff-261230)](https://github.com/astral-sh/ruff)
 [![Checked with mypy](https://img.shields.io/badge/mypy-checked-blue)](http://mypy-lang.org/)
 [![License](https://img.shields.io/badge/license-Apache--2.0-green)](LICENSE)
@@ -115,6 +115,21 @@ The GitHub Actions pipeline (`.github/workflows/ci.yml`) consists of four jobs:
 The tests require no accounts: the whole chain (collect → analyze → graph →
 tighten) over mocked clients built on the `azure-mgmt-*` SDK models is pinned
 in `tests/test_azure_collector.py` and `tests/test_azure_pipeline.py`.
+
+A fifth, **scheduled** check — a separate workflow
+(`.github/workflows/iam-freshness.yml`, not part of the PR pipeline) —
+keeps the action-level inventory honest against AWS itself: every Monday
+it re-reads each action-level service's live Service Authorization
+Reference page (the `iam_source_url` column already points there) and
+diffs it against `data/aws_service_actions_2026-11.tsv` — new AWS
+actions, removed actions and access-level changes become a GitHub issue
+with suggested rows (`scripts/check_iam_freshness.py --print-new-rows`).
+Unknown actions classify as `unclassified` (fail-closed), so inventory
+rot degrades accuracy, not safety — the run reports instead of
+blocking. A page that cannot be fetched (AWS docs rate-limits
+CloudFront-fronted requests; measured reset ≈ 45–60 s, so the checker
+retries with backoff) fails the run: an unverified freshness state must
+not look like a pass.
 
 ## Permission graph (Neo4j, Task 3)
 
