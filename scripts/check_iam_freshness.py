@@ -30,8 +30,9 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_PREFIX_FILE = REPO_ROOT / "data" / "iam_dataset_prefixes.txt"
 
 REFERENCE_URLS = (
-    "https://raw.githubusercontent.com/iann0036/iam-dataset/master/iam_definition.json",
-    "https://raw.githubusercontent.com/iann0036/iam-dataset/main/iam_definition.json",
+    # Verified live path (2026-11): the iam-dataset repository keeps the AWS
+    # definition under the aws/ directory; the previous root-level paths 404.
+    "https://raw.githubusercontent.com/iann0036/iam-dataset/main/aws/iam_definition.json",
 )
 
 USER_AGENT = "permtrim-freshness-check/1.0"
@@ -196,39 +197,54 @@ def _write_step_summary(text: str) -> None:
         handle.write(text + "\n")
 
 
+def _post_new_drift_issue(api: str, token: str, report: str) -> None:
+    """Create the drift issue, degrading gracefully if labels are rejected.
+
+    A missing or rejected label must never cost the drift signal itself, so
+    a 400/422 on the labeled request is retried once without labels.
+    """
+    payload: dict[str, Any] = {
+        "title": DRIFT_ISSUE_TITLE,
+        "body": report,
+        "labels": ["iam-inventory-drift"],
+    }
+    try:
+        _http_post(api, token, payload)
+    except urllib.error.HTTPError as exc:
+        if exc.code not in (400, 422):
+            raise
+        retry: dict[str, Any] = {"title": DRIFT_ISSUE_TITLE, "body": report}
+        _http_post(api, token, retry)
+
+
 def open_drift_issue(report: str) -> bool:
     """Open or update the drift issue when GitHub credentials exist.
 
     Returns True when an issue action was performed. Without a token
-    (for example in unit tests or local runs) nothing is posted.
+    (for example in unit tests or local runs) nothing is posted. Issue
+    creation is best-effort: a posting failure is reported as a warning
+    and never changes the check's exit code, because the red run and the
+    report already carry the drift signal.
     """
     token = os.environ.get("GITHUB_TOKEN")
     repository = os.environ.get("GITHUB_REPOSITORY")
     if not token or not repository:
         return False
     api = f"https://api.github.com/repos/{repository}/issues"
-    existing = json.loads(_http_get(f"{api}?state=open&per_page=100", token))
-    if isinstance(existing, list):
-        for issue in existing:
-            if issue.get("title") == DRIFT_ISSUE_TITLE:
-                issue_number = issue.get("number")
-                if isinstance(issue_number, int):
-                    _http_post(
-                        f"{api}/{issue_number}/comments",
-                        token,
-                        {"body": report},
-                    )
-                    return True
-    _http_post(
-        api,
-        token,
-        {
-            "title": DRIFT_ISSUE_TITLE,
-            "body": report,
-            "labels": ["iam-inventory-drift"],
-        },
-    )
-    return True
+    try:
+        existing = json.loads(_http_get(f"{api}?state=open&per_page=100", token))
+        if isinstance(existing, list):
+            for issue in existing:
+                if issue.get("title") == DRIFT_ISSUE_TITLE:
+                    issue_number = issue.get("number")
+                    if isinstance(issue_number, int):
+                        _http_post(f"{api}/{issue_number}/comments", token, {"body": report})
+                        return True
+        _post_new_drift_issue(api, token, report)
+        return True
+    except (OSError, ValueError) as exc:
+        print(f"WARNING: could not open the drift issue: {exc}", file=sys.stderr)
+        return False
 
 
 def main() -> int:
