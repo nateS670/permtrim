@@ -30,10 +30,8 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_PREFIX_FILE = REPO_ROOT / "data" / "iam_dataset_prefixes.txt"
 
 REFERENCE_URLS = (
-    "https://raw.githubusercontent.com/iann0036/iam-dataset"
-    "/master/iam_definition.json",
-    "https://raw.githubusercontent.com/iann0036/iam-dataset"
-    "/main/iam_definition.json",
+    "https://raw.githubusercontent.com/iann0036/iam-dataset/master/iam_definition.json",
+    "https://raw.githubusercontent.com/iann0036/iam-dataset/main/iam_definition.json",
 )
 
 USER_AGENT = "permtrim-freshness-check/1.0"
@@ -57,9 +55,7 @@ def _headers(token: str | None = None) -> dict[str, str]:
 def _http_get(url: str, token: str | None = None) -> str:
     """GET a URL and return the response body as text."""
     request = urllib.request.Request(url, headers=_headers(token))
-    with urllib.request.urlopen(
-        request, timeout=HTTP_TIMEOUT_SECONDS
-    ) as response:
+    with urllib.request.urlopen(request, timeout=HTTP_TIMEOUT_SECONDS) as response:
         return response.read().decode("utf-8")
 
 
@@ -72,9 +68,7 @@ def _http_post(url: str, token: str, payload: dict[str, Any]) -> None:
         headers=_headers(token),
         method="POST",
     )
-    with urllib.request.urlopen(
-        request, timeout=HTTP_TIMEOUT_SECONDS
-    ) as response:
+    with urllib.request.urlopen(request, timeout=HTTP_TIMEOUT_SECONDS) as response:
         response.read()
 
 
@@ -105,9 +99,7 @@ def _extract_service_items(payload: Any) -> list[Any]:
             value = payload.get(key)
             if isinstance(value, list):
                 return value
-        if payload and all(
-            isinstance(value, (dict, list)) for value in payload.values()
-        ):
+        if payload and all(isinstance(value, (dict, list)) for value in payload.values()):
             return [{"service": key} for key in payload]
     return []
 
@@ -156,9 +148,7 @@ def fetch_reference() -> set[str]:
     raise ReferenceUnavailableError(f"AWS reference unreachable: {details}")
 
 
-def compute_drift(
-    inventory: set[str], reference: set[str]
-) -> tuple[list[str], list[str]]:
+def compute_drift(inventory: set[str], reference: set[str]) -> tuple[list[str], list[str]]:
     """Return (new_prefixes, removed_prefixes) between the two sets."""
     return sorted(reference - inventory), sorted(inventory - reference)
 
@@ -167,31 +157,22 @@ def build_drift_report(new: list[str], removed: list[str]) -> str:
     """Build the English markdown report for a drift detection."""
     lines = ["# IAM inventory drift", ""]
     lines.append(
-        "New service prefixes found in the live AWS reference that are"
-        " missing from the local inventory:"
+        "New service prefixes found in the live AWS reference that are missing from the local inventory:"
     )
     lines.append("")
     for prefix in new:
         lines.append(f"- {prefix}")
     lines.append("")
     if removed:
-        lines.append(
-            "Service prefixes no longer in the reference"
-            f" (informational): {', '.join(removed)}"
-        )
+        lines.append(f"Service prefixes no longer in the reference (informational): {', '.join(removed)}")
         lines.append("")
     lines.append("Next steps:")
     lines.append("1. Add the new prefixes to data/iam_dataset_prefixes.txt.")
-    lines.append(
-        "2. Classify their actions following the inventory maintenance"
-        " guide in the docs."
-    )
+    lines.append("2. Classify their actions following the inventory maintenance guide in the docs.")
     return "\n".join(lines).strip()
 
 
-def build_fresh_report(
-    inventory_count: int, reference_count: int, removed: list[str]
-) -> str:
+def build_fresh_report(inventory_count: int, reference_count: int, removed: list[str]) -> str:
     """Build the English markdown report for a passing freshness check."""
     lines = [
         "# IAM inventory freshness check",
@@ -200,10 +181,7 @@ def build_fresh_report(
         f"Live reference prefixes: {reference_count}",
     ]
     if removed:
-        lines.append(
-            "Service prefixes no longer in the reference"
-            f" (informational): {', '.join(removed)}"
-        )
+        lines.append(f"Service prefixes no longer in the reference (informational): {', '.join(removed)}")
     lines.append("")
     lines.append("PASS: no new AWS service prefixes since the snapshot.")
     return "\n".join(lines)
@@ -279,9 +257,7 @@ def main() -> int:
         _write_step_summary(report)
         if open_drift_issue(report):
             print("A drift issue was opened or updated on GitHub.")
-        print(
-            f"RESULT: DRIFT ({len(new)} new prefix(es))", file=sys.stderr
-        )
+        print(f"RESULT: DRIFT ({len(new)} new prefix(es))", file=sys.stderr)
         return EXIT_DRIFT
     report = build_fresh_report(len(inventory), len(reference), removed)
     print(report)
