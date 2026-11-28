@@ -89,6 +89,60 @@ def test_drift_opens_github_issue_with_token(tmp_path: Path, monkeypatch: Any) -
     assert "new-service" in payload["body"]
 
 
+def test_drift_exit_code_survives_issue_post_failure(tmp_path: Path, monkeypatch: Any, capsys: Any) -> None:
+    prefix_file = _write_prefix_file(tmp_path, ["ec2"])
+    monkeypatch.setattr(check, "DEFAULT_PREFIX_FILE", prefix_file)
+    monkeypatch.setattr(sys, "argv", ["check_iam_freshness.py"])
+    monkeypatch.setenv("GITHUB_TOKEN", "test-token")
+    monkeypatch.setenv("GITHUB_REPOSITORY", "nateS670/permtrim")
+    monkeypatch.delenv("GITHUB_STEP_SUMMARY", raising=False)
+
+    def fake_get(url: str, token: str | None = None) -> str:
+        if "api.github.com" in url:
+            return "[]"
+        return _reference_payload(["ec2", "new-service"])
+
+    def fake_post(url: str, token: str, payload: dict[str, Any]) -> None:
+        raise urllib.error.HTTPError(url, 500, "server error", None, None)
+
+    monkeypatch.setattr(check, "_http_get", fake_get)
+    monkeypatch.setattr(check, "_http_post", fake_post)
+    exit_code = check.main()
+    assert exit_code == check.EXIT_DRIFT
+    err = capsys.readouterr().err
+    assert "WARNING" in err
+    assert "RESULT: DRIFT" in err
+
+
+def test_issue_post_retries_without_labels_on_rejection(tmp_path: Path, monkeypatch: Any) -> None:
+    prefix_file = _write_prefix_file(tmp_path, ["ec2"])
+    monkeypatch.setattr(check, "DEFAULT_PREFIX_FILE", prefix_file)
+    monkeypatch.setattr(sys, "argv", ["check_iam_freshness.py"])
+    monkeypatch.setenv("GITHUB_TOKEN", "test-token")
+    monkeypatch.setenv("GITHUB_REPOSITORY", "nateS670/permtrim")
+    monkeypatch.delenv("GITHUB_STEP_SUMMARY", raising=False)
+
+    posts: list[tuple[str, dict[str, Any]]] = []
+
+    def fake_get(url: str, token: str | None = None) -> str:
+        if "api.github.com" in url:
+            return "[]"
+        return _reference_payload(["ec2", "new-service"])
+
+    def fake_post(url: str, token: str, payload: dict[str, Any]) -> None:
+        posts.append((url, payload))
+        if "labels" in payload:
+            raise urllib.error.HTTPError(url, 422, "Validation Failed", None, None)
+
+    monkeypatch.setattr(check, "_http_get", fake_get)
+    monkeypatch.setattr(check, "_http_post", fake_post)
+    exit_code = check.main()
+    assert exit_code == check.EXIT_DRIFT
+    assert len(posts) == 2
+    assert posts[0][1]["labels"] == ["iam-inventory-drift"]
+    assert "labels" not in posts[1][1]
+
+
 def test_unreachable_reference_fails_loudly(tmp_path: Path, monkeypatch: Any, capsys: Any) -> None:
     prefix_file = _write_prefix_file(tmp_path, ["ec2"])
     monkeypatch.setattr(check, "DEFAULT_PREFIX_FILE", prefix_file)
