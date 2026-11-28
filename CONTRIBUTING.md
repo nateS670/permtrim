@@ -1,3 +1,4 @@
+
 # Contributing
 
 Thanks for contributing! permtrim is an audit tool that reduces multi-cloud
@@ -108,6 +109,35 @@ to validate Azure actions):
    existing `tests/test_azure*.py` files can be used as templates.
 9. **Docs** — the provider section in README, the status table in
    `docs/roadmap.md`, and a `docs/sample_report_gcp.html` example.
+
+## Keeping the IAM action inventory fresh
+
+The action-level services (`data/aws_service_actions_2026-11.tsv`) are
+hand-transcribed snapshots of AWS Service Authorization Reference pages.
+AWS adds actions continuously, so the inventory rots; the scheduled
+`iam-freshness` workflow notices and opens an issue. When that happens
+(or before adding a new action-level service):
+
+1. Run `python scripts/check_iam_freshness.py --print-new-rows` — it
+   fetches every service's live reference page (the `iam_source_url`
+   column) and prints suggested `unclassified` rows for actions AWS
+   added. Mind the page slug: it is derived from `iam_source_url` and is
+   **not** always the IAM prefix (`health-agent`'s page is
+   `list_connecthealth.html`).
+2. For every new action, check the service's CloudTrail logging
+   documentation and set the real `data`/`management` classification —
+   the suggested default `unclassified` is only the safe placeholder.
+   Keep the canonical TSV spelling: an empty trailing `event_source_url`
+   cell is **omitted** (no trailing tab), so web uploads that trim
+   trailing whitespace cannot mangle the file.
+3. `python scripts/build_engine_tables.py` and commit the regenerated
+   `scripts/engine_tables.generated.py` together with the TSV. The build
+   also validates every inventory row: URL shapes, non-empty
+   `access_level` within the IAM reference's documented set
+   (Read / Write / List / Tagging / Permissions management), and no
+   `event_source_url` on `unclassified` rows.
+4. The offline test battery in `tests/test_freshness.py` pins the
+   parser and diff logic; live pages are never fetched in unit tests.
 
 ## Code style
 
