@@ -9,12 +9,8 @@ import urllib.error
 from pathlib import Path
 from typing import Any
 
-SCRIPT_PATH = (
-    Path(__file__).resolve().parents[1] / "scripts" / "check_iam_freshness.py"
-)
-_SPEC = importlib.util.spec_from_file_location(
-    "check_iam_freshness", SCRIPT_PATH
-)
+SCRIPT_PATH = Path(__file__).resolve().parents[1] / "scripts" / "check_iam_freshness.py"
+_SPEC = importlib.util.spec_from_file_location("check_iam_freshness", SCRIPT_PATH)
 assert _SPEC is not None and _SPEC.loader is not None
 check: Any = importlib.util.module_from_spec(_SPEC)
 _SPEC.loader.exec_module(check)
@@ -31,9 +27,7 @@ def _reference_payload(prefixes: list[str]) -> str:
     return json.dumps(services)
 
 
-def test_fresh_inventory_passes(
-    tmp_path: Path, monkeypatch: Any, capsys: Any
-) -> None:
+def test_fresh_inventory_passes(tmp_path: Path, monkeypatch: Any, capsys: Any) -> None:
     prefix_file = _write_prefix_file(tmp_path, ["ec2", "s3", "lambda"])
     monkeypatch.setattr(check, "DEFAULT_PREFIX_FILE", prefix_file)
     monkeypatch.setattr(sys, "argv", ["check_iam_freshness.py"])
@@ -49,9 +43,7 @@ def test_fresh_inventory_passes(
     assert "PASS" in output
 
 
-def test_new_reference_prefix_is_drift(
-    tmp_path: Path, monkeypatch: Any, capsys: Any
-) -> None:
+def test_new_reference_prefix_is_drift(tmp_path: Path, monkeypatch: Any, capsys: Any) -> None:
     prefix_file = _write_prefix_file(tmp_path, ["ec2", "s3"])
     monkeypatch.setattr(check, "DEFAULT_PREFIX_FILE", prefix_file)
     monkeypatch.setattr(sys, "argv", ["check_iam_freshness.py"])
@@ -68,9 +60,7 @@ def test_new_reference_prefix_is_drift(
     assert "DRIFT" in captured.err
 
 
-def test_drift_opens_github_issue_with_token(
-    tmp_path: Path, monkeypatch: Any
-) -> None:
+def test_drift_opens_github_issue_with_token(tmp_path: Path, monkeypatch: Any) -> None:
     prefix_file = _write_prefix_file(tmp_path, ["ec2"])
     monkeypatch.setattr(check, "DEFAULT_PREFIX_FILE", prefix_file)
     monkeypatch.setattr(sys, "argv", ["check_iam_freshness.py"])
@@ -99,9 +89,7 @@ def test_drift_opens_github_issue_with_token(
     assert "new-service" in payload["body"]
 
 
-def test_unreachable_reference_fails_loudly(
-    tmp_path: Path, monkeypatch: Any, capsys: Any
-) -> None:
+def test_unreachable_reference_fails_loudly(tmp_path: Path, monkeypatch: Any, capsys: Any) -> None:
     prefix_file = _write_prefix_file(tmp_path, ["ec2"])
     monkeypatch.setattr(check, "DEFAULT_PREFIX_FILE", prefix_file)
     monkeypatch.setattr(sys, "argv", ["check_iam_freshness.py"])
@@ -117,9 +105,7 @@ def test_unreachable_reference_fails_loudly(
     assert "network is down" in captured.err
 
 
-def test_malformed_reference_fails_closed(
-    tmp_path: Path, monkeypatch: Any, capsys: Any
-) -> None:
+def test_malformed_reference_fails_closed(tmp_path: Path, monkeypatch: Any, capsys: Any) -> None:
     prefix_file = _write_prefix_file(tmp_path, ["ec2"])
     monkeypatch.setattr(check, "DEFAULT_PREFIX_FILE", prefix_file)
     monkeypatch.setattr(sys, "argv", ["check_iam_freshness.py"])
@@ -133,9 +119,7 @@ def test_malformed_reference_fails_closed(
     assert "unreachable" in capsys.readouterr().err
 
 
-def test_empty_reference_fails_closed(
-    tmp_path: Path, monkeypatch: Any
-) -> None:
+def test_empty_reference_fails_closed(tmp_path: Path, monkeypatch: Any) -> None:
     prefix_file = _write_prefix_file(tmp_path, ["ec2"])
     monkeypatch.setattr(check, "DEFAULT_PREFIX_FILE", prefix_file)
     monkeypatch.setattr(sys, "argv", ["check_iam_freshness.py"])
@@ -147,9 +131,7 @@ def test_empty_reference_fails_closed(
     assert check.main() == check.EXIT_CHECK_FAILED
 
 
-def test_removed_prefix_is_informational_only(
-    tmp_path: Path, monkeypatch: Any, capsys: Any
-) -> None:
+def test_removed_prefix_is_informational_only(tmp_path: Path, monkeypatch: Any, capsys: Any) -> None:
     prefix_file = _write_prefix_file(tmp_path, ["ec2", "ghost-service"])
     monkeypatch.setattr(check, "DEFAULT_PREFIX_FILE", prefix_file)
     monkeypatch.setattr(sys, "argv", ["check_iam_freshness.py"])
@@ -168,10 +150,7 @@ def test_removed_prefix_is_informational_only(
 def test_load_inventory_prefixes_parses_comments(tmp_path: Path) -> None:
     path = tmp_path / "prefixes.txt"
     path.write_text(
-        "# AWS service prefixes\n"
-        "\n"
-        "ec2, s3\n"
-        "Lambda\n",
+        "# AWS service prefixes\n\nec2, s3\nLambda\n",
         encoding="utf-8",
     )
     prefixes = check.load_inventory_prefixes(path)

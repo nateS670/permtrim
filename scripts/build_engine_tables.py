@@ -545,8 +545,7 @@ for svc in sorted(set(doc_data) | set(inventory)):
     unknown = doc - set(inv_set)
     if unknown:
         raise SystemExit(
-            f"ERROR — {svc}: data-event TSV actions missing from "
-            f"the inventory: {sorted(unknown)}"
+            f"ERROR — {svc}: data-event TSV actions missing from the inventory: {sorted(unknown)}"
         )
     if inv_data != doc:
         raise SystemExit(
