@@ -767,6 +767,47 @@ class TestDataPlaneClassification:
         ):
             assert classify_aws_data_plane(action) == "unclassified", action
 
+    def test_amplifygen3_connect_is_data_event(self):
+        """Amplify Gen3 (2026-12 dataset reconcile): the
+        AWS::AmplifyGen3::Branch CloudTrail data-event row maps to the
+        ``amplifygen3`` IAM prefix, and Connect is its one documented data
+        event — the backend data access of a Gen3 app, logged as DbConnect
+        and invisible to lookup_events. The classification must stay
+        "data": a management label would make a working app's backend
+        grant look unused and let the tightener strip it."""
+        from permtrim.analyzer.engine import (
+            _AWS_DATA_EVENT_SERVICES,
+            classify_aws_data_plane,
+            is_data_plane_action,
+        )
+
+        assert "amplifygen3" in _AWS_DATA_EVENT_SERVICES
+        assert classify_aws_data_plane("amplifygen3:connect") == "data"
+        assert classify_aws_data_plane("amplifygen3:Connect") == "data"
+        assert is_data_plane_action("amplifygen3:connect", provider="aws") is True
+
+    def test_amplifygen3_other_actions_are_unclassified(self):
+        """The 88 other transcribed amplifygen3 actions have no documented
+        CloudTrail category: they stay unclassified (fail-closed) — never
+        management, since inventory presence alone never proves management —
+        so an unused-looking grant surfaces for manual review instead of
+        being silently removable."""
+        from permtrim.analyzer.engine import classify_aws_data_plane
+
+        assert classify_aws_data_plane("amplifygen3:createapp") == "unclassified"
+        for action in (
+            "amplifygen3:createdeployment",
+            "amplifygen3:createenvironment",
+            "amplifygen3:getfile",
+            "amplifygen3:getbranch",
+            "amplifygen3:listapps",
+            "amplifygen3:resetcache",
+            "amplifygen3:startauthorizationflow",
+            "amplifygen3:tagresource",
+            "amplifygen3:updateenvironment",
+        ):
+            assert classify_aws_data_plane(action) == "unclassified", action
+
     def test_engine_tables_match_generated_artifact(self):
         """CI gap fix: engine.py embeds the five service tables the build
         script emits into scripts/engine_tables.generated.py, and until now

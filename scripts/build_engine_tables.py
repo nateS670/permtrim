@@ -62,24 +62,24 @@ for _p in (TSV, PREFIXES, ACTION_TSV, INVENTORY_TSV):
 
 # resources.type (without AWS::) -> IAM prefix in the bundled dataset, or None
 ROW_MAP: dict[str, str | None] = {
-    "Abuse::Report": None,
+    "Abuse::Report": "abuse",
     "Account::ControlledDomain": None,  # internal OMW service, not account mgmt APIs
-    "AgentAccessMCP::Tools": None,
-    "AgentRegistry::Registry": None,  # no 'agent-registry' prefix in dataset
+    "AgentAccessMCP::Tools": "agentaccess-mcp",
+    "AgentRegistry::Registry": "agent-registry",
     "AIDevOps::AgentSpace": "aidevops",
     "AIDevOps::Association": "aidevops",
     "AIDevOps::OperatorAppTeam": "aidevops",
     "AIDevOps::PipelineMetadata": "aidevops",
     "AIDevOps::Service": "aidevops",
     "AIOps::InvestigationGroup": "aiops",
-    "AmplifyGen3::Branch": "amplify",  # amplifybackend handled below if present
+    "AmplifyGen3::Branch": "amplifygen3",  # own prefix since the 2026-12 dataset reconcile
     "AOSS::Collection": "aoss",
     "AppConfig::Configuration": "appconfig",
     "AppSync::GraphQLApi": "appsync",
     "ApplicationSignals::InstrumentationConfig": "application-signals",
     "AppMonetization::App": None,
-    "Assurance::Environment": None,
-    "AWSExternalAnthropic::Workspace": None,
+    "Assurance::Environment": "assurance",
+    "AWSExternalAnthropic::Workspace": "aws-external-anthropic",
     "Backup::BackupAccessPoint": "backup",
     "Backup::SearchJob": "backup",
     "BedrockAgentCore::Payments": "bedrock-agentcore",
@@ -115,7 +115,7 @@ ROW_MAP: dict[str, str | None] = {
     "BedrockAgentCore::WorkloadIdentity": "bedrock-agentcore",
     "BedrockAgentCore::WorkloadIdentityDirectory": "bedrock-agentcore",
     "BedrockMantle::Project": "bedrock-mantle",  # CreateInference data events; prefix is in the dataset
-    "BedrockWebSearch::Tool": None,
+    "BedrockWebSearch::Tool": "bedrock-websearch",
     "B2BI::Transformer": "b2bi",
     "Cassandra::Stream": "cassandra",
     "Cassandra::Table": "cassandra",
@@ -139,12 +139,12 @@ ROW_MAP: dict[str, str | None] = {
     "CodeWhisperer::Profile": "codewhisperer",
     "CodeGuruProfiler::ProfilingGroup": "codeguru-profiler",
     "Cognito::IdentityPool": "cognito-identity",
-    "Context::AgentContext": None,
-    "Context::Task": None,
+    "Context::AgentContext": "context",
+    "Context::Task": "context",
     "ContextMCP::Tools": None,
-    "Continuum::SupplyChainPackageDecision": None,
-    "Continuum::SupplyChainPackageVulnerability": None,
-    "CredentialBroker::CredentialProvider": None,
+    "Continuum::SupplyChainPackageDecision": "continuum",
+    "Continuum::SupplyChainPackageVulnerability": "continuum",
+    "CredentialBroker::CredentialProvider": "credentialbroker",
     "DiodeAlerting::LinkedAlert": None,
     "DynamoDB::Stream": "dynamodb",
     "DynamoDB::Table": "dynamodb",
@@ -154,7 +154,7 @@ ROW_MAP: dict[str, str | None] = {
     "ECS::ContainerInstance": "ecs",
     "EKS::Dashboard": "eks",
     "EMRWAL::Workspace": None,  # no emrwal prefix in dataset
-    "EndUserMessaging::NotifyCodeVerification": None,
+    "EndUserMessaging::NotifyCodeVerification": "end-user-messaging",
     "Events::Endpoint": "events",
     "Events::EventBus": "events",
     "Events::EventSource": "events",
@@ -217,7 +217,7 @@ ROW_MAP: dict[str, str | None] = {
     "NovaAct::WorkflowRun": "nova-act",  # CreateAct / InvokeActStep data events
     "One::UKey": "one",
     "One::User": "one",
-    "Osm::Space": None,
+    "Osm::Space": "osm",
     "PaymentCryptography::Alias": "payment-cryptography",
     "PaymentCryptography::Key": "payment-cryptography",
     "PCAConnectorAD::Connector": "pca-connector-ad",
@@ -319,7 +319,7 @@ ROW_MAP: dict[str, str | None] = {
     "UXC::AccountCustomization": "uxc",
     "VerifiedPermissions::PolicyStore": "verifiedpermissions",
     "WellArchitected::AgentRecommendation": "wellarchitected",
-    "WorkloadTelemetry::CertificateTelemetry": None,
+    "WorkloadTelemetry::CertificateTelemetry": "workload-telemetry",
     "XRay::Trace": "xray",
 }
 
