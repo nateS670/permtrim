@@ -397,6 +397,7 @@ if lost:
 
 management_only = dataset - data_services
 
+
 # --- residual safety scan: a management-only prefix whose camel-cased form
 # appears as a word inside any resources.type of the doc table means a
 # missed mapping (the dangerous direction: a data-event service silently
