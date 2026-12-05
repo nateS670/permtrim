@@ -1,4 +1,5 @@
 service	action	source_url
+amplifygen3	connect	https://docs.aws.amazon.com/amplify/latest/userguide/security_iam_backend.html
 bedrock-mantle	createinference	https://docs.aws.amazon.com/bedrock/latest/userguide/logging-cloudtrail-mantle.html
 bedrock-mantle	getinference	https://docs.aws.amazon.com/bedrock/latest/userguide/logging-cloudtrail-mantle.html
 bedrock-mantle	cancelinference	https://docs.aws.amazon.com/bedrock/latest/userguide/logging-cloudtrail-mantle.html
