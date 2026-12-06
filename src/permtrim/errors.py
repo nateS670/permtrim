@@ -15,6 +15,8 @@ __all__ = [
     "ThrottlingError",
     "ProviderNotSupportedError",
     "CollectorOperationError",
+    "SimulationError",
+    "SimulationUnavailableError",
 ]
 
 
@@ -44,3 +46,18 @@ class ProviderNotSupportedError(CollectorError):
 
 class CollectorOperationError(CollectorError):
     """A provider API call failed for a reason other than auth/throttling."""
+
+
+class SimulationError(PermTrimError):
+    """Base class for live policy-simulation failures (Task 7)."""
+
+
+class SimulationUnavailableError(SimulationError):
+    """The live AWS IAM Policy Simulator could not be reached or evaluated.
+
+    Raised for ANY infrastructure-level failure (no credentials, region
+    errors, throttling, API errors) — the guardrail treats it as "the live
+    layer is absent", records ``simulator: "unavailable"`` on the verdict
+    and keeps the statically validated outcome. SDK details stay inside the
+    exception message; callers never see ``botocore`` types.
+    """
