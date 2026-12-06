@@ -10,30 +10,44 @@ engine gets the final say: :meth:`IAMPolicySimulatorClient.simulate_custom_polic
 (``iam:SimulateCustomPolicy``) evaluates the *not-yet-attached* draft, and
 :meth:`IAMPolicySimulatorClient.simulate_principal_policy`
 (``iam:SimulatePrincipalPolicy``) evaluates the policies already attached to
-a real user/group/role (used for comparisons and future drift tracking).
+a real user/group/role (exposed for comparisons and future drift tracking).
 The simulation is read-only — it never performs the API operations it
 evaluates.
 
-Honesty rules (per the AWS caveats: results can differ from the live
-environment because context keys, resource policies and SCPs may not be
-fully represented):
+What a draft has to prove
+-------------------------
+The used actions are simulated in groups that share one set of original
+resource scopes (:func:`simulation_groups`), each group against one concrete
+probe ARN per recorded scope (``arn:...:bucket/*`` becomes
+``arn:...:bucket/permtrim-wildcard``). For every action the draft must be
+allowed on EVERY probed resource: the API answers with one
+``EvaluationResult`` per action, whose top-level ``EvalDecision`` is the most
+restrictive decision across all requested resources, with the per-resource
+detail nested under ``ResourceSpecificResults``. A single denied resource is
+enough to reject the draft, so :func:`denied_actions` requires ``allowed`` on
+the action-level decision AND on every per-resource decision.
+
+Honesty rules (AWS: simulation results can differ from the live environment —
+permtrim supplies only the draft, no context keys, permission boundaries,
+resource policies or SCPs):
 
 * A used action AWS would DENY under the draft blocks acceptance — the
   draft goes back to the proposer with the denial as feedback; a stubborn
   deterministic fallback ends in ``manual_review`` (never a rendered
   policy).
-* Any infrastructure failure (no credentials, throttling, API error) is
-  translated into :class:`~permtrim.errors.SimulationUnavailableError`;
-  the guardrail records ``simulator: "unavailable"`` and the outcome stays
-  statically validated. The live layer is an ADDITIONAL verification
-  layer, never a hard runtime dependency — and never a production
-  guarantee by itself.
+* Any infrastructure failure (no credentials, region errors, throttling,
+  API or transport errors) is translated into
+  :class:`~permtrim.errors.SimulationUnavailableError`; the guardrail
+  records ``simulation="unavailable"`` and keeps the statically validated
+  outcome. The live layer is an ADDITIONAL verification layer, never a hard
+  runtime dependency — and never a production guarantee by itself.
 """
 
 from __future__ import annotations
 
 import json
 import logging
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from typing import Any
 
 import boto3
@@ -41,7 +55,13 @@ from botocore.exceptions import BotoCoreError, ClientError, NoCredentialsError, 
 
 from ..errors import SimulationUnavailableError
 
-__all__ = ["IAMPolicySimulatorClient", "PolicySimulator", "denied_actions"]
+__all__ = [
+    "IAMPolicySimulatorClient",
+    "PolicySimulator",
+    "denied_actions",
+    "probe_arn",
+    "simulation_groups",
+]
 
 LOGGER = logging.getLogger(__name__)
 
@@ -54,33 +74,189 @@ _MAX_ACTIONS_PER_CALL = 100
 _PAGE_SIZE = 100
 _ALLOWED = "allowed"
 
+# Filler that replaces the IAM wildcards when a concrete probe ARN is built
+# from a recorded scope. It contains no ``*`` or ``?`` itself, so the probe
+# matches the pattern it was derived from.
+_WILDCARD_FILL = "permtrim-wildcard"
+_SINGLE_CHAR_FILL = "x"
 
-def denied_actions(evaluation_results: list[dict[str, Any]]) -> list[str]:
-    """Extract the actions AWS would NOT allow, from raw EvaluationResults.
 
-    The response shape varies with the request: one EvaluationResult per
-    action (generic resource), or one per action x resource pair (explicit
-    ``ResourceArns``), each optionally carrying per-resource
-    ``ResourceSpecificResults``. The rule is the same in every shape: an
-    action counts as DENIED only when the caller can perform it on NONE of
-    the evaluated resources — matching the tightener's contract that a
-    denial must mean "this draft would break observed usage".
+# --------------------------------------------------------------------------- #
+# Decision extraction (pure functions)
+# --------------------------------------------------------------------------- #
+
+
+def _text(value: Any) -> str:
+    """Lowercase ``value`` when it is a string, else ``""``."""
+    return value.lower() if isinstance(value, str) else ""
+
+
+def _action_name(value: Any) -> str:
+    """Lowercase, stripped action name — ``""`` for anything that is not one."""
+    return value.strip().lower() if isinstance(value, str) else ""
+
+
+def _missing_context(row: Mapping[str, Any]) -> tuple[str, ...]:
+    values = row.get("MissingContextValues")
+    if not isinstance(values, list):
+        return ()
+    # Kept as AWS wrote them: context key names are case-insensitive, the
+    # reviewer should see the documented spelling.
+    return tuple(value for value in values if isinstance(value, str) and value)
+
+
+def _iter_decisions(
+    evaluation_results: Iterable[Any],
+) -> Iterator[tuple[str, str | None, str, tuple[str, ...]]]:
+    """Yield ``(action, resource, decision, missing_context_keys)`` per decision.
+
+    ``resource`` is ``None`` for the action-level decision of an
+    ``EvaluationResult`` and the probed ARN for the per-resource decisions
+    under ``ResourceSpecificResults``. A missing or malformed decision is
+    yielded as ``""`` — never as ``"allowed"``.
+    """
+    for row in evaluation_results:
+        if not isinstance(row, dict):
+            continue
+        name = row.get("EvalActionName")
+        if not isinstance(name, str) or not name:
+            continue
+        action = name.lower()
+        yield action, None, _text(row.get("EvalDecision")), _missing_context(row)
+        specifics = row.get("ResourceSpecificResults")
+        if specifics is None:
+            continue
+        if not isinstance(specifics, list):
+            # Present but unreadable: it proves nothing, so it must not
+            # count as an allow.
+            yield action, None, "", ()
+            continue
+        for specific in specifics:
+            if not isinstance(specific, dict):
+                # Unreadable per-resource entry: it proves nothing, so it
+                # must not count as an allow.
+                yield action, None, "", ()
+                continue
+            resource = specific.get("EvalResourceName")
+            yield (
+                action,
+                resource if isinstance(resource, str) else None,
+                _text(specific.get("EvalResourceDecision")),
+                _missing_context(specific),
+            )
+
+
+def denied_actions(evaluation_results: Iterable[Any], requested: Iterable[str] | None = None) -> list[str]:
+    """Actions the simulator did not allow on EVERY resource it evaluated.
+
+    AWS answers with one ``EvaluationResult`` per action. Its top-level
+    ``EvalDecision`` is documented as the most restrictive decision across
+    all requested resources, and ``ResourceSpecificResults[]`` carries the
+    per-resource decisions (``EvalResourceDecision``). This function does
+    not rely on the aggregate alone: an action counts as allowed only when
+    its action-level decision AND every per-resource decision are
+    ``allowed``. Anything else — ``explicitDeny``, ``implicitDeny``, a
+    missing or unrecognised decision, an unreadable row — is a denial. If an
+    older response shape carries several rows for one action, all of them
+    must allow it.
+
+    Fail-closed on purpose: for a draft that must keep working wherever the
+    principal was originally allowed, one denied resource is a regression,
+    and in a security tool a wrongly reported ALLOW is worse than a draft
+    sent back for review.
+
+    Args:
+        evaluation_results: Raw ``EvaluationResults`` (batching and
+            pagination already merged by the caller).
+        requested: The action names that were asked for. Any requested
+            action without a result row is reported as denied — a response
+            that silently dropped an action proves nothing about it.
 
     Returns:
         Lowercase action names, sorted and deduplicated.
     """
-    verdicts: dict[str, list[str]] = {}
-    for row in evaluation_results:
-        if not isinstance(row, dict):
+    allowed_everywhere: dict[str, bool] = {}
+    for action, _resource, decision, _missing in _iter_decisions(evaluation_results):
+        allowed_everywhere[action] = allowed_everywhere.get(action, True) and decision == _ALLOWED
+    denied = {action for action, allowed in allowed_everywhere.items() if not allowed}
+    if requested is not None:
+        asked = {name for action in requested if (name := _action_name(action))}
+        denied |= asked - allowed_everywhere.keys()
+    return sorted(denied)
+
+
+def probe_arn(scope: str) -> str:
+    """A concrete ARN that lies inside a recorded resource scope pattern.
+
+    The IAM wildcards ``*`` (any sequence) and ``?`` (one character) are
+    replaced by filler text, so the probe matches the scope it was derived
+    from and contains no wildcard of its own. Scopes without wildcards are
+    returned unchanged. The resource does not need to exist in the account.
+    """
+    return scope.replace("*", _WILDCARD_FILL).replace("?", _SINGLE_CHAR_FILL)
+
+
+def simulation_groups(
+    used_actions: Iterable[str], used_action_resources: Mapping[str, Sequence[str]] | None
+) -> list[tuple[list[str], list[str] | None]]:
+    """Split the used actions into ``(actions, resource_arns)`` simulation groups.
+
+    Actions are grouped by the resource scopes they were originally granted
+    on, and each group is simulated only against its own scopes. Evaluating
+    an action against another action's resources would test grants the
+    principal never had and report false denials.
+
+    ``resource_arns`` is ``None`` when the API's documented default (the
+    generic ``*`` resource) should be used: for actions with no recorded
+    provenance and for actions whose scopes include ``*`` — no concrete
+    probe can stand in for "any resource". Every other scope contributes one
+    concrete probe ARN (:func:`probe_arn`).
+
+    Groups come back in a stable order (generic group first, then by probe
+    list) so the API calls are reproducible.
+    """
+    grouped: dict[tuple[str, ...] | None, list[str]] = {}
+    for action in used_actions:
+        name = _action_name(action)
+        if not name:
             continue
-        action = str(row.get("EvalActionName", "")).lower()
-        if not action:
-            continue
-        verdicts.setdefault(action, []).append(str(row.get("EvalDecision", "")).lower())
-        for specific in row.get("ResourceSpecificResults") or []:
-            if isinstance(specific, dict) and specific.get("EvalDecision"):
-                verdicts[action].append(str(specific["EvalDecision"]).lower())
-    return sorted(action for action, decisions in verdicts.items() if all(d != _ALLOWED for d in decisions))
+        scopes = [
+            scope for scope in (used_action_resources or {}).get(name, ()) if isinstance(scope, str) and scope
+        ]
+        key: tuple[str, ...] | None = None
+        if scopes and "*" not in scopes:
+            key = tuple(sorted({probe_arn(scope) for scope in scopes}))
+        grouped.setdefault(key, []).append(name)
+    ordered = sorted(grouped, key=lambda key: (key is not None, key or ()))
+    return [(grouped[key], list(key) if key is not None else None) for key in ordered]
+
+
+# --------------------------------------------------------------------------- #
+# boto3 client
+# --------------------------------------------------------------------------- #
+
+
+def _unavailable(exc: Exception, operation: str) -> SimulationUnavailableError:
+    """Translate one SDK failure into the provider-neutral error."""
+    if isinstance(exc, NoCredentialsError):
+        return SimulationUnavailableError(
+            f"No AWS credentials for {operation!r} — run 'aws configure', set AWS_PROFILE, "
+            "or attach an instance role (live simulation skipped)."
+        )
+    if isinstance(exc, NoRegionError):
+        return SimulationUnavailableError(
+            f"No AWS region configured for {operation!r} — set AWS_DEFAULT_REGION (live simulation skipped)."
+        )
+    if isinstance(exc, ClientError):
+        response = exc.response if isinstance(exc.response, dict) else {}
+        error = response.get("Error")
+        if not isinstance(error, dict):
+            error = {}
+        return SimulationUnavailableError(
+            f"AWS API call {operation!r} failed ({error.get('Code', 'Unknown')}): "
+            f"{error.get('Message', str(exc))} (live simulation skipped)"
+        )
+    return SimulationUnavailableError(f"AWS {operation!r} unavailable: {exc} (live simulation skipped)")
 
 
 class IAMPolicySimulatorClient:
@@ -175,52 +351,44 @@ class IAMPolicySimulatorClient:
             client = self._iam()
         except BotoCoreError as exc:
             # e.g. ProfileNotFound for a broken AWS_PROFILE — client setup, not a call
-            raise SimulationUnavailableError(
-                f"AWS IAM client unavailable for {operation!r}: {exc} (live simulation skipped)"
-            ) from exc
+            raise _unavailable(exc, f"{operation} (client setup)") from exc
         LOGGER.debug("iam.%s(%s)", operation, base_kwargs)
         kwargs = dict(base_kwargs)
         kwargs["MaxItems"] = _PAGE_SIZE
         results: list[dict[str, Any]] = []
+        seen_markers: set[str] = set()
         while True:
             try:
                 response = getattr(client, operation)(**kwargs)
-            except NoCredentialsError as exc:
-                raise SimulationUnavailableError(
-                    f"No AWS credentials for {operation!r} — run 'aws configure', set "
-                    "AWS_PROFILE, or attach an instance role (live simulation skipped)."
-                ) from exc
-            except NoRegionError as exc:
-                raise SimulationUnavailableError(
-                    f"No AWS region configured for {operation!r} — set AWS_DEFAULT_REGION "
-                    "(live simulation skipped)."
-                ) from exc
-            except ClientError as exc:
-                error = exc.response.get("Error", {})
-                code = error.get("Code", "Unknown")
-                message = error.get("Message", str(exc))
-                raise SimulationUnavailableError(
-                    f"AWS API call {operation!r} failed ({code}): {message} (live simulation skipped)"
-                ) from exc
-            except BotoCoreError as exc:
-                raise SimulationUnavailableError(
-                    f"AWS {operation!r} transport error: {exc} (live simulation skipped)"
-                ) from exc
-            results.extend(response.get("EvaluationResults") or [])
+            except (BotoCoreError, ClientError) as exc:
+                raise _unavailable(exc, operation) from exc
+            page = response.get("EvaluationResults")
+            if isinstance(page, list):
+                results.extend(page)
             if not response.get("IsTruncated"):
                 return results
-            kwargs["Marker"] = response["Marker"]
+            # A truncated page without a fresh Marker would loop forever or
+            # pass off a partial answer as complete; either way actions
+            # would silently go unevaluated.
+            marker = response.get("Marker")
+            if not isinstance(marker, str) or not marker or marker in seen_markers:
+                raise SimulationUnavailableError(
+                    f"AWS {operation!r} returned a truncated page without a new Marker — "
+                    "results would be incomplete (live simulation skipped)"
+                )
+            seen_markers.add(marker)
+            kwargs["Marker"] = marker
 
 
 class PolicySimulator:
     """The Guardrail's live-simulator hook (:data:`SimulatorCallable`).
 
-    Signature: ``(draft, used_actions, resource_arns) -> actions AWS would
-    DENY``. A draft with every used action allowed returns ``[]``; any
-    infrastructure failure raises
-    :class:`~permtrim.errors.SimulationUnavailableError` (the guardrail
-    handles it by recording ``simulator: "unavailable"``); anything else is
-    a bug and propagates.
+    Signature: ``(draft, actions, resource_arns) -> actions AWS would not
+    allow on every evaluated resource``. A draft that allows every action on
+    every probed resource returns ``[]``; an infrastructure failure raises
+    :class:`~permtrim.errors.SimulationUnavailableError`, which the guardrail
+    turns into ``simulation="unavailable"``. Any other exception is a bug
+    and propagates.
     """
 
     def __init__(self, client: IAMPolicySimulatorClient) -> None:
@@ -229,13 +397,22 @@ class PolicySimulator:
     def __call__(
         self,
         draft: dict[str, Any],
-        used_actions: list[str],
+        actions: list[str],
         resource_arns: list[str] | None = None,
     ) -> list[str]:
-        if not used_actions:
+        wanted = {name for action in actions if (name := _action_name(action))}
+        if not wanted:
             return []
-        results = self._client.simulate_custom_policy([draft], list(used_actions), resource_arns)
-        denied = set(denied_actions(results))
+        results = self._client.simulate_custom_policy([draft], sorted(wanted), resource_arns)
         # Sanity: only report actions the caller actually asked about.
-        wanted = {action.lower() for action in used_actions}
-        return sorted(denied & wanted)
+        denied = {action for action in denied_actions(results, requested=wanted) if action in wanted}
+        for action, resource, decision, missing in _iter_decisions(results):
+            if action in denied and decision != _ALLOWED:
+                LOGGER.warning(
+                    "policy simulator: %s -> %s%s%s",
+                    action,
+                    decision or "no decision",
+                    f" on {resource}" if resource else "",
+                    f" (missing context keys: {', '.join(missing)})" if missing else "",
+                )
+        return sorted(denied)
