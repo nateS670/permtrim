@@ -14,13 +14,15 @@ the unified snapshot schema.
 | 3 | Graph database processing (Neo4j) | ✅ Complete (0.5.0) |
 | 4 | Terraform generation with LLM + guardrail (Ollama / Llama-3) | ✅ Complete (0.2.0) |
 | 5 | Azure integration (`collectors/azure_collector.py`) | ✅ Complete (1.0.0) |
+| 7 | Live AWS IAM Policy Simulator verification (`llm/simulator.py`) | ✅ Complete (post-1.0.0) |
 
 ## Post-v1.0.0 ideas
 
 - A third provider (GCP IAM) — follow the "adding a new provider" guide in
   `CONTRIBUTING.md`.
-- Live guardrail verification based on `iam:SimulatePrincipalPolicy`.
-- A comparison mode that tracks permission bloat (drift) over time.
+- A comparison mode that tracks permission bloat (drift) over time; the
+  `iam:SimulatePrincipalPolicy` client for it is in place (see Task 7) but
+  not wired to the CLI.
 
 ## Task 2 — Least-privilege analyzer (`analyzer/`) — ✅ COMPLETE
 
@@ -65,12 +67,46 @@ Local inference (Ollama, default `llama3.2`; data never leaves the machine).
 Flow: findings → LLM draft → **guardrail** (hallucination check, coverage,
 no-new-permissions, structure) → on rejection the error is fed back
 (3 attempts) → deterministic fallback if still failing. Accepted drafts are
-converted into `aws_iam_policy` HCL (heredoc JSON). The
-`Guardrail(simulator=...)` hook is ready to take a boto3
-SimulatePrincipalPolicy wrapper; skipped in offline mode. Tested scenarios:
+converted into `aws_iam_policy` HCL (heredoc JSON). Tested scenarios:
 an LLM that hallucinates gets rejected and fixes itself with feedback; an
 LLM that tries to "fix" coverage with `Action: "*"` gets rejected;
 deterministic fallback for a stubborn LLM.
+
+## Task 7 — Live AWS IAM Policy Simulator (`llm/simulator.py`) — ✅ COMPLETE
+
+An optional, additional verification layer on top of the static guardrails:
+`permtrim tighten <snapshot> --simulate` (AWS only; needs AWS credentials and
+`iam:SimulateCustomPolicy` on the calling identity). The simulation performs
+no real API operations.
+
+- `IAMPolicySimulatorClient` wraps `iam:SimulateCustomPolicy` (a policy that
+  is not attached yet) and `iam:SimulatePrincipalPolicy` (the policies
+  attached to a real user, group or role — exposed for comparisons, not
+  wired to the CLI). Actions are batched, pages are followed through
+  `Marker`, and every SDK failure — no credentials, no region, access
+  denied, throttling, transport errors, a truncated page without a new
+  marker — becomes `SimulationUnavailableError`.
+- Each used action is simulated against its own original resource scopes
+  (`simulation_groups`): one concrete probe ARN per recorded scope
+  (`probe_arn`), and the API's generic `*` resource for `*` scopes or
+  missing provenance.
+- `denied_actions` applies the most restrictive rule: an action counts as
+  allowed only when AWS allows it on every evaluated resource. A missing or
+  unreadable decision is a denial, and so is a requested action that is
+  absent from the response.
+- The guardrail skips the live layer for Azure drafts and for drafts that
+  already failed a static check, and records what happened on the verdict
+  and the outcome (`simulation`: `passed` / `denied` / `unavailable` /
+  `None`).
+- A denial rejects the draft and is fed back to the proposer. A denied
+  deterministic fallback ends in `manual_review` with
+  `review_reason: "simulation_denied"` and no policy generated.
+
+Not a guarantee: AWS documents that simulation results can differ from the
+live environment, and permtrim supplies no context keys, permission
+boundaries, resource policies or SCPs. `tests/test_simulator.py` runs against
+a scripted fake boto3 session; CI has no AWS credentials, so the live API
+itself is not exercised there.
 
 ## Task 5 — Azure RBAC (`collectors/azure_collector.py`) — ✅ COMPLETE
 
@@ -108,6 +144,5 @@ role JSON).
 ## Task 6 remaining candidates (per feedback)
 
 - CloudTrail → S3 → Athena pipeline (to go beyond the 90-day lookup limit).
-- Pre-verification with the IAM Policy Simulator (could be part of Task 4).
 - CI: GitHub Actions — pytest + ruff + mypy; Neo4j with testcontainers.
 - `permtrim report` command: HTML report generation.

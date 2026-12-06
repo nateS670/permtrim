@@ -4,6 +4,7 @@ Examples:
     permtrim collect --days 30 --output data/aws_snapshot.json
     permtrim analyze data/aws_snapshot.json --output data/findings.json
     permtrim tighten data/aws_snapshot.json --output data/tightened
+    permtrim tighten data/aws_snapshot.json --simulate   # + AWS IAM Policy Simulator
     permtrim demo                      # offline end-to-end on bundled fixtures
 """
 
@@ -24,7 +25,17 @@ from .analyzer.azure_registry import AzureActionRegistry
 from .collectors import AWSCollectorConfig, create_collector, write_json_document
 from .errors import PermTrimError
 from .graph import build_graph, ingest_model, render_graph, write_cypher_script, write_query_script
-from .llm import DeterministicProposer, OllamaProposer, Tightener, TightenerConfig, policy_to_hcl
+from .llm import (
+    DeterministicProposer,
+    Guardrail,
+    IAMPolicySimulatorClient,
+    OllamaProposer,
+    PolicySimulator,
+    SimulatorCallable,
+    Tightener,
+    TightenerConfig,
+    policy_to_hcl,
+)
 
 __all__ = ["main", "build_parser"]
 
@@ -133,6 +144,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="Tighten even when the principal holds unused-looking data-plane grants "
         "(s3/lambda/dynamodb/qldb): lookup_events cannot see data events, so their usage "
         "is unknown (default: refuse and request manual review).",
+    )
+    tighten.add_argument(
+        "--simulate",
+        action="store_true",
+        help="Also evaluate every draft with the AWS IAM Policy Simulator (iam:SimulateCustomPolicy; "
+        "needs AWS credentials; AWS only). An additional check on top of the static guardrails, "
+        "not a guarantee: permtrim supplies no context keys, resource policies or SCPs, so the "
+        "simulation cannot take them into account. "
+        "A denied used action sends the draft back; if the deterministic fallback is denied too, "
+        "the principal goes to manual review with no policy generated.",
     )
     tighten.add_argument(
         "--log-level",
@@ -316,6 +337,15 @@ def _build_proposer(args: argparse.Namespace, registry: Any) -> Any:
     return DeterministicProposer()
 
 
+def _build_live_simulator() -> SimulatorCallable:
+    """Live AWS IAM Policy Simulator hook built from the ambient credentials.
+
+    Kept as a separate factory so tests can substitute a fake without ever
+    contacting AWS. The calling identity needs ``iam:SimulateCustomPolicy``.
+    """
+    return PolicySimulator(IAMPolicySimulatorClient())
+
+
 def _cmd_tighten(args: argparse.Namespace) -> int:
     document = json.loads(args.snapshot.read_text(encoding="utf-8"))
     provider = document.get("meta", {}).get("provider", "aws")
@@ -346,6 +376,14 @@ def _cmd_tighten(args: argparse.Namespace) -> int:
         proposer = DeterministicProposer(
             cast("ActionRegistry | None", registry), azure_subscription=subscription
         )
+    guardrail: Guardrail | None = None
+    if getattr(args, "simulate", False):
+        if provider == "azure":
+            # The AWS simulator cannot evaluate Azure role definitions; say so
+            # instead of silently reporting outcomes as simulated.
+            LOGGER.warning("Azure provider: the live policy simulator is AWS-only (--simulate ignored)")
+        else:
+            guardrail = Guardrail(cast("ActionRegistry", registry), simulator=_build_live_simulator())
     tightener = Tightener(
         proposer=proposer,
         registry=cast("ActionRegistry", registry),
@@ -354,6 +392,7 @@ def _cmd_tighten(args: argparse.Namespace) -> int:
             allow_truncated_window=getattr(args, "allow_truncated_window", False),
             allow_unknown_data_plane_usage=getattr(args, "allow_unknown_data_plane_usage", False),
         ),
+        guardrail=guardrail,
     )
     result = tightener.tighten(report)
 
@@ -393,8 +432,18 @@ def _cmd_tighten(args: argparse.Namespace) -> int:
                     )
             elif outcome.review_reason == "conditional_grants":
                 note = " — original grants carry Condition elements (MFA/VPC/...); tighten manually"
+            elif outcome.review_reason == "simulation_denied":
+                denied = ", ".join(outcome.simulation_denied)
+                note = (
+                    f" — the AWS IAM Policy Simulator DENIES used actions under every draft ({denied}); "
+                    "no policy generated"
+                )
             else:
                 note = " — review manually"
+        if outcome.simulation is not None and outcome.review_reason != "simulation_denied":
+            # What the live layer actually did — "unavailable" means the
+            # outcome rests on static validation only.
+            note += f" [policy simulator: {outcome.simulation}]"
         print(f"  {outcome.principal:<28} {outcome.label}{note}")
 
     validated = result.validated
@@ -423,10 +472,10 @@ def _cmd_tighten(args: argparse.Namespace) -> int:
                 "# touch live access and stay manual review steps. After a role\n"
                 "# is created, review it and then e.g.:\n"
                 "#   az role assignment create --assignee <principal-id> \\\n"
-                '#       --role "<role name from role_<principal>.json>" \\\n'
-                '#       --scope "<scope>"\n'
+                "#       --role \"<role name from role_<principal>.json>\" \\\n"
+                "#       --scope \"<scope>\"\n"
                 "#   az role assignment delete --assignee <principal-id> \\\n"
-                '#       --role "<old role name>" --scope "<scope>"\n\n' + "\n".join(az_parts) + "\n",
+                "#       --role \"<old role name>\" --scope \"<scope>\"\n\n" + "\n".join(az_parts) + "\n",
                 encoding="utf-8",
             )
             apply_path.chmod(0o755)
