@@ -72,7 +72,9 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Azure subscription id (or AZURE_SUBSCRIPTION_ID env; provider=azure).",
     )
-    collect.add_argument("--tenant-id", default=None, help="Azure tenant id for service-principal auth (provider=azure).")
+    collect.add_argument(
+        "--tenant-id", default=None, help="Azure tenant id for service-principal auth (provider=azure)."
+    )
     collect.add_argument(
         "--client-id",
         default=None,
