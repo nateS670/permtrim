@@ -29,6 +29,14 @@ Outcome statuses (honest about what was actually validated):
   tightening from incomplete usage data could break production, so no policy
   is generated until the window is complete.
 * ``idle`` — no working usage in the window; access-review candidate.
+
+When a live simulator is hooked (``permtrim tighten --simulate``), every
+accepted outcome also records what it did in ``PrincipalOutcome.simulation``:
+``"passed"`` (AWS allowed the used actions on every probed resource),
+``"unavailable"`` (AWS could not be reached — the outcome rests on static
+validation only) or ``"denied"`` (AWS denied a used action under every
+draft, the deterministic fallback included: ``manual_review`` with
+``review_reason="simulation_denied"``, no policy generated).
 """
 
 from __future__ import annotations
@@ -59,11 +67,21 @@ class PrincipalOutcome:
     finding: PrincipalFinding | None = None
     policy: dict[str, Any] | None = None
     # Why a ``manual_review`` outcome was produced: ``"conditional_grants"``
-    # (used actions came in under a Condition element) or
+    # (used actions came in under a Condition element),
     # ``"unknown_data_plane_usage"`` (grants on the data plane whose usage
-    # the activity source cannot see). Lets the CLI print the real reason
-    # instead of a generic Condition-only note. ``None`` for other statuses.
+    # the activity source cannot see) or ``"simulation_denied"`` (the live
+    # AWS IAM Policy Simulator denied a used action under every draft). Lets
+    # the CLI print the real reason instead of a generic Condition-only
+    # note. ``None`` for other statuses.
     review_reason: str | None = None
+    # Live AWS IAM Policy Simulator result for the accepted draft:
+    # ``"passed"`` | ``"unavailable"`` | ``"denied"``, or ``None`` when no
+    # simulator was hooked (offline runs), the draft is an Azure role
+    # definition, or no policy was validated.
+    simulation: str | None = None
+    # Used actions the live simulator denied (lowercase); empty unless
+    # ``simulation == "denied"``.
+    simulation_denied: list[str] = field(default_factory=list)
 
     @property
     def label(self) -> str:
@@ -102,6 +120,8 @@ class TightenResult:
                     "status": o.status,
                     "proposer": o.proposer,
                     "review_reason": o.review_reason,
+                    "simulation": o.simulation,
+                    "simulation_denied": o.simulation_denied,
                     "attempts": o.attempts,
                     "policy": o.policy,
                 }
@@ -180,6 +200,14 @@ class Tightener:
             sum(1 for o in result.outcomes if o.status == "idle"),
             sum(1 for o in result.outcomes if o.status == "failed"),
         )
+        simulated = [o for o in result.outcomes if o.simulation is not None]
+        if simulated:
+            LOGGER.info(
+                "Live policy simulation: %d passed, %d unavailable (static validation only), %d denied",
+                sum(1 for o in simulated if o.simulation == "passed"),
+                sum(1 for o in simulated if o.simulation == "unavailable"),
+                sum(1 for o in simulated if o.simulation == "denied"),
+            )
         return result
 
     # ------------------------------------------------------------- internals
@@ -260,6 +288,7 @@ class Tightener:
                     attempts=attempts_log,
                     finding=finding,
                     policy=draft,
+                    simulation=verdict.simulation,
                 )
             attempts_log.append(f"attempt {attempt}: rejected — {verdict.feedback}")
             feedback = verdict.feedback
@@ -274,6 +303,17 @@ class Tightener:
                 outcome.proposer = self._fallback.name
                 outcome.attempts.append("fallback: deterministic policy accepted")
                 outcome.policy = draft
+                outcome.simulation = verdict.simulation
+                return outcome
+            if verdict.simulation == "denied":
+                # AWS itself denies a used action under the fallback too. The
+                # only honest outcome is a human review — never a rendered
+                # policy that would break observed usage.
+                outcome.status = "manual_review"
+                outcome.review_reason = "simulation_denied"
+                outcome.simulation = "denied"
+                outcome.simulation_denied = verdict.denied_actions
+                outcome.attempts.append(f"fallback rejected by the live policy simulator: {verdict.feedback}")
                 return outcome
             outcome.attempts.append(f"fallback rejected (bug!): {verdict.feedback}")
         else:

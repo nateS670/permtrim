@@ -57,7 +57,7 @@ class SimulationUnavailableError(SimulationError):
 
     Raised for ANY infrastructure-level failure (no credentials, region
     errors, throttling, API errors) — the guardrail treats it as "the live
-    layer is absent", records ``simulator: "unavailable"`` on the verdict
+    layer is absent", records ``simulation="unavailable"`` on the verdict
     and keeps the statically validated outcome. SDK details stay inside the
     exception message; callers never see ``botocore`` types.
     """
