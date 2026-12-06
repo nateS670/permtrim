@@ -72,9 +72,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Azure subscription id (or AZURE_SUBSCRIPTION_ID env; provider=azure).",
     )
-    collect.add_argument(
-        "--tenant-id", default=None, help="Azure tenant id for service-principal auth (provider=azure)."
-    )
+    collect.add_argument("--tenant-id", default=None, help="Azure tenant id for service-principal auth (provider=azure).")
     collect.add_argument(
         "--client-id",
         default=None,
@@ -472,10 +470,10 @@ def _cmd_tighten(args: argparse.Namespace) -> int:
                 "# touch live access and stay manual review steps. After a role\n"
                 "# is created, review it and then e.g.:\n"
                 "#   az role assignment create --assignee <principal-id> \\\n"
-                "#       --role \"<role name from role_<principal>.json>\" \\\n"
-                "#       --scope \"<scope>\"\n"
+                '#       --role "<role name from role_<principal>.json>" \\\n'
+                '#       --scope "<scope>"\n'
                 "#   az role assignment delete --assignee <principal-id> \\\n"
-                "#       --role \"<old role name>\" --scope \"<scope>\"\n\n" + "\n".join(az_parts) + "\n",
+                '#       --role "<old role name>" --scope "<scope>"\n\n' + "\n".join(az_parts) + "\n",
                 encoding="utf-8",
             )
             apply_path.chmod(0o755)
