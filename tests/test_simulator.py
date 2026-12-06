@@ -411,7 +411,7 @@ class TestSimulationGroups:
             ["s3:getobject"],
             {"s3:getobject": ["arn:aws:s3:::corp-data/*", "arn:aws:s3:::audits", "arn:aws:s3:::audits"]},
         )
-        assert groups == [("s3:getobject"], S3_PROBES)]
+        assert groups == [(["s3:getobject"], S3_PROBES)]
 
     def test_scopes_that_instantiate_alike_share_one_probe(self):
         groups = simulation_groups(
