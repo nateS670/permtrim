@@ -1,6 +1,6 @@
 """Task 8.1 — activity provenance & coverage model contracts.
 
-Pins the properties agreed in the Task 8 design (and the PR #8 review):
+Pins the properties agreed in the Task 8 design and the PR #8 reviews:
 
 1. **Backward compatibility** — every Task 8 field is optional with an
    "absent" default; objects built the pre-Task-8 way (the current
@@ -14,13 +14,15 @@ Pins the properties agreed in the Task 8 design (and the PR #8 review):
 3. **Fail-closed defaults** — an absent or unverified coverage never claims
    completeness: the default status is ``unknown`` and ``window_complete``
    defaults to ``False``.
-4. **Selector scope** — the trail-side narrowing (ARN prefixes,
-   eventSource/eventName, read/write, and their negations) is represented,
+4. **Selector scope** — the trail-side narrowing is represented with
+   CloudTrail's own advanced-selector vocabulary (``field``/``operator``/
+   ``value`` conditions; AND within a selector group, OR between groups),
    because record existence for a covered type+region does not prove a
-   *specific* resource was captured.
-5. **Consistency** — contradictory status/window combinations raise at
-   construction, and ``is_complete_for`` answers per-usage completeness
-   fail-closed.
+   *specific* resource, action or identity was captured.
+5. **Fail-closed verification** — contradictory status/window combinations
+   raise at construction; a dimension a selector narrows but the query
+   does not supply answers ``False``; conditions on fields the query
+   cannot supply (``eventType``, ``userAgent``, …) never certify.
 """
 
 from __future__ import annotations
@@ -31,6 +33,20 @@ from datetime import datetime, timezone
 import pytest
 
 from permtrim.models import (
+    FIELD_AWS_REGION,
+    FIELD_ERROR_MESSAGE,
+    FIELD_EVENT_CATEGORY,
+    FIELD_EVENT_ID,
+    FIELD_EVENT_NAME,
+    FIELD_EVENT_SOURCE,
+    FIELD_EVENT_TYPE,
+    FIELD_MANAGEMENT_EVENT,
+    FIELD_READ_ONLY,
+    FIELD_RECIPIENT_ACCOUNT_ID,
+    FIELD_RESOURCES_ARN,
+    FIELD_SESSION_CREDENTIAL_FROM_CONSOLE,
+    FIELD_USER_AGENT,
+    FIELD_USER_IDENTITY_ARN,
     ActivityCoverage,
     ActivityEvent,
     ActivityLog,
@@ -39,7 +55,9 @@ from permtrim.models import (
     EventCoverage,
     PrincipalKind,
     PrincipalRef,
-    ReadWriteType,
+    SelectorCondition,
+    SelectorGroup,
+    SelectorOperator,
     SelectorScope,
     UsageSummary,
 )
@@ -62,6 +80,16 @@ def _event(**overrides: object) -> ActivityEvent:
     }
     kwargs.update(overrides)
     return ActivityEvent(**kwargs)  # type: ignore[arg-type]
+
+
+def _group(*conditions: SelectorCondition) -> SelectorGroup:
+    """One selector's terms (AND semantics inside the group)."""
+    return SelectorGroup(conditions=list(conditions))
+
+
+def _scope(*groups: SelectorGroup) -> SelectorScope:
+    """A trail's selector list (OR semantics between groups)."""
+    return SelectorScope(groups=list(groups))
 
 
 def _verified(
@@ -300,7 +328,17 @@ class TestActivityLogCoverage:
     def test_models_package_exports_the_new_contracts(self):
         import permtrim.models as models
 
-        for name in ("ActivityCoverage", "CoverageStatus", "EventCoverage", "ReadWriteType", "SelectorScope"):
+        for name in (
+            "ActivityCoverage",
+            "CoverageStatus",
+            "EventCoverage",
+            "SelectorCondition",
+            "SelectorGroup",
+            "SelectorOperator",
+            "SelectorScope",
+            "FIELD_RESOURCES_ARN",
+            "FIELD_USER_IDENTITY_ARN",
+        ):
             assert getattr(models, name) is not None
             assert name in models.__all__
 
@@ -309,80 +347,362 @@ class TestActivityLogCoverage:
 
 
 class TestSelectorScope:
-    def test_default_scope_is_unrestricted(self):
+    def test_scope_without_groups_is_unrestricted(self):
         scope = SelectorScope()
         assert scope.is_unrestricted()
-        assert scope.covers_arn("arn:aws:s3:::any-bucket/key")
-        assert scope.covers_event(event_source="s3.amazonaws.com", event_name="GetObject", read_only=True)
-        assert scope.covers_event(event_source="lambda.amazonaws.com", event_name="Invoke", read_only=False)
+        # an inspected, unrestricted selector certifies anything
+        assert scope.certifies({}) is True
+        assert scope.certifies({FIELD_RESOURCES_ARN: None}) is True
 
-    def test_resource_arn_prefixes_narrow_coverage(self):
-        scope = SelectorScope(resource_arns=["arn:aws:s3:::tracked-bucket"])
-        assert scope.covers_arn("arn:aws:s3:::tracked-bucket/prefix/key")
-        assert not scope.covers_arn("arn:aws:s3:::other-bucket/key")
+    def test_empty_group_certifies_everything(self):
+        # a selector with no conditions keeps every event
+        scope = _scope(_group())
+        assert scope.is_unrestricted()
+        assert scope.certifies({}) is True
 
-    def test_excluded_prefixes_always_win(self):
-        scope = SelectorScope(exclude_resource_arns=["arn:aws:s3:::audits"])
-        assert not scope.covers_arn("arn:aws:s3:::audits/2026/log.json")
-        assert scope.covers_arn("arn:aws:s3:::normal-bucket/key")
-        assert not scope.is_unrestricted()
-
-    def test_included_and_excluded_prefixes_combine(self):
-        scope = SelectorScope(
-            resource_arns=["arn:aws:s3:::tracked"],
-            exclude_resource_arns=["arn:aws:s3:::tracked/secret"],
+    def test_arn_prefix_condition_narrows_coverage(self):
+        scope = _scope(
+            _group(
+                SelectorCondition(FIELD_RESOURCES_ARN, SelectorOperator.STARTS_WITH, "arn:aws:s3:::tracked")
+            )
         )
-        assert scope.covers_arn("arn:aws:s3:::tracked/file")
-        assert not scope.covers_arn("arn:aws:s3:::tracked/secret/key")
+        assert scope.certifies({FIELD_RESOURCES_ARN: "arn:aws:s3:::tracked/key"}) is True
+        assert scope.certifies({FIELD_RESOURCES_ARN: "arn:aws:s3:::other/key"}) is False
 
-    def test_event_source_and_event_name_filters(self):
-        scope = SelectorScope(event_sources=["s3.amazonaws.com"], event_names=["GetObject", "PutObject"])
-        assert scope.covers_event(event_source="s3.amazonaws.com", event_name="GetObject")
-        assert not scope.covers_event(event_source="lambda.amazonaws.com", event_name="GetObject")
-        assert not scope.covers_event(event_source="s3.amazonaws.com", event_name="DeleteObject")
-        assert scope.covers_event()  # no dimension given -> nothing to check
-
-    def test_excluded_event_sources_and_names(self):
-        scope = SelectorScope(
-            exclude_event_sources=["cloudtrail.amazonaws.com"],
-            exclude_event_names=["PutObject"],
+    def test_exclusion_is_a_same_group_condition(self):
+        # "all of this bucket, except the secret prefix": both conditions
+        # must hold inside ONE selector
+        scope = _scope(
+            _group(
+                SelectorCondition(FIELD_RESOURCES_ARN, SelectorOperator.STARTS_WITH, "arn:aws:s3:::tracked"),
+                SelectorCondition(
+                    FIELD_RESOURCES_ARN, SelectorOperator.NOT_STARTS_WITH, "arn:aws:s3:::tracked/secret"
+                ),
+            )
         )
-        assert not scope.covers_event(event_source="cloudtrail.amazonaws.com")
-        assert not scope.covers_event(event_name="PutObject")
-        assert scope.covers_event(event_source="s3.amazonaws.com", event_name="GetObject")
+        assert scope.certifies({FIELD_RESOURCES_ARN: "arn:aws:s3:::tracked/file"}) is True
+        assert scope.certifies({FIELD_RESOURCES_ARN: "arn:aws:s3:::tracked/secret/key"}) is False
 
-    def test_read_write_narrowing(self):
-        read_only_scope = SelectorScope(read_write=ReadWriteType.READ_ONLY)
-        assert read_only_scope.covers_event(read_only=True)
-        assert not read_only_scope.covers_event(read_only=False)
-        write_only_scope = SelectorScope(read_write=ReadWriteType.WRITE_ONLY)
-        assert write_only_scope.covers_event(read_only=False)
-        assert not write_only_scope.covers_event(read_only=True)
-
-    def test_raw_cloudtrail_read_write_strings_are_coerced(self):
-        assert SelectorScope(read_write="ReadOnly").read_write is ReadWriteType.READ_ONLY
-        with pytest.raises(ValueError):
-            SelectorScope(read_write="Sometimes")  # type: ignore[arg-type]
-
-    def test_scope_serializes_all_seven_terms(self):
-        scope = SelectorScope(
-            read_write=ReadWriteType.READ_ONLY,
-            resource_arns=["arn:aws:s3:::tracked-bucket"],
-            event_sources=["s3.amazonaws.com"],
-            event_names=["GetObject"],
-            exclude_resource_arns=["arn:aws:s3:::tracked-bucket/secret"],
-            exclude_event_sources=["kms.amazonaws.com"],
-            exclude_event_names=["DeleteObject"],
+    def test_event_source_and_name_equality(self):
+        scope = _scope(
+            _group(
+                SelectorCondition(FIELD_EVENT_SOURCE, SelectorOperator.EQUALS, "s3.amazonaws.com"),
+                SelectorCondition(FIELD_EVENT_NAME, SelectorOperator.EQUALS, "GetObject"),
+            )
         )
-        assert scope.to_dict() == {
-            "read_write": "ReadOnly",
-            "resource_arns": ["arn:aws:s3:::tracked-bucket"],
-            "event_sources": ["s3.amazonaws.com"],
-            "event_names": ["GetObject"],
-            "exclude_resource_arns": ["arn:aws:s3:::tracked-bucket/secret"],
-            "exclude_event_sources": ["kms.amazonaws.com"],
-            "exclude_event_names": ["DeleteObject"],
+        query = {FIELD_EVENT_SOURCE: "s3.amazonaws.com", FIELD_EVENT_NAME: "GetObject"}
+        assert scope.certifies(query) is True
+        assert (
+            scope.certifies({FIELD_EVENT_SOURCE: "lambda.amazonaws.com", FIELD_EVENT_NAME: "GetObject"})
+            is False
+        )
+        assert (
+            scope.certifies({FIELD_EVENT_SOURCE: "s3.amazonaws.com", FIELD_EVENT_NAME: "DeleteObject"})
+            is False
+        )
+
+    def test_read_only_condition(self):
+        read_only = _scope(_group(SelectorCondition(FIELD_READ_ONLY, SelectorOperator.EQUALS, True)))
+        assert read_only.certifies({FIELD_READ_ONLY: True}) is True
+        assert read_only.certifies({FIELD_READ_ONLY: False}) is False
+        write_only = _scope(_group(SelectorCondition(FIELD_READ_ONLY, SelectorOperator.EQUALS, "false")))
+        assert write_only.certifies({FIELD_READ_ONLY: False}) is True
+        assert write_only.certifies({FIELD_READ_ONLY: True}) is False
+
+    def test_operator_strings_are_coerced_case_insensitively(self):
+        assert SelectorCondition(FIELD_EVENT_NAME, "startswith", "Get").operator is (
+            SelectorOperator.STARTS_WITH
+        )
+        assert SelectorCondition(FIELD_EVENT_NAME, "EQUALS", "Get").operator is SelectorOperator.EQUALS
+
+    def test_unknown_operator_never_certifies(self):
+        # "Contains" is not a CloudTrail operator; it parses but can never
+        # be evaluated (fail-closed)
+        condition = SelectorCondition(FIELD_EVENT_NAME, "Contains", "Get")
+        assert condition.operator == "Contains"
+        scope = _scope(_group(condition))
+        assert scope.certifies({FIELD_EVENT_NAME: "GetObject"}) is False
+
+    def test_not_equals_and_ends_with_operators(self):
+        scope = _scope(
+            _group(
+                SelectorCondition(FIELD_EVENT_NAME, SelectorOperator.NOT_EQUALS, "DeleteObject"),
+                SelectorCondition(FIELD_USER_AGENT, SelectorOperator.ENDS_WITH, "aws-cli/2."),
+            )
+        )
+        assert (
+            scope.certifies({FIELD_EVENT_NAME: "GetObject", FIELD_USER_AGENT: "tooling/aws-cli/2."}) is True
+        )
+        assert (
+            scope.certifies({FIELD_EVENT_NAME: "DeleteObject", FIELD_USER_AGENT: "tooling/aws-cli/2."})
+            is False
+        )
+        assert scope.certifies({FIELD_EVENT_NAME: "GetObject", FIELD_USER_AGENT: "botocore/1.34"}) is False
+
+    def test_condition_serializes_field_operator_value(self):
+        condition = SelectorCondition(FIELD_RESOURCES_ARN, SelectorOperator.STARTS_WITH, "arn:aws:s3:::b")
+        assert condition.to_dict() == {
+            "field": "resources.ARN",
+            "operator": "StartsWith",
+            "value": "arn:aws:s3:::b",
         }
+
+    def test_bool_value_is_normalized_to_string(self):
+        condition = SelectorCondition(FIELD_READ_ONLY, SelectorOperator.EQUALS, True)
+        assert condition.value == "true"
+        assert condition.to_dict()["value"] == "true"
+
+    def test_condition_round_trips_from_dict(self):
+        doc = {"field": "eventName", "operator": "Equals", "value": "GetObject"}
+        condition = SelectorCondition.from_dict(doc)
+        assert condition.operator is SelectorOperator.EQUALS
+        assert condition.to_dict() == doc
+
+
+# ---------------------------------------------- review 1: missing dimensions
+
+
+class TestFailClosedOnMissingDimensions:
+    """PR #8 review, finding 1: a selector that narrows a dimension the
+    query cannot supply must answer "not complete" — never "complete"."""
+
+    def _tracked_getobject(self) -> EventCoverage:
+        """Verified coverage whose trail records only one bucket AND only
+        GetObject — the review's exact example."""
+        return _verified(
+            selector_scope=_scope(
+                _group(
+                    SelectorCondition(
+                        FIELD_RESOURCES_ARN, SelectorOperator.STARTS_WITH, "arn:aws:s3:::tracked-bucket/"
+                    ),
+                    SelectorCondition(FIELD_EVENT_NAME, SelectorOperator.EQUALS, "GetObject"),
+                )
+            )
+        )
+
+    def test_no_dimensions_supplied_is_not_complete(self):
+        coverage = self._tracked_getobject()
+        assert coverage.is_complete_for(resource_type="AWS::S3::Object", region="eu-west-1") is False
+
+    def test_arn_without_event_name_is_not_complete(self):
+        coverage = self._tracked_getobject()
+        assert (
+            coverage.is_complete_for(
+                resource_type="AWS::S3::Object",
+                region="eu-west-1",
+                arn="arn:aws:s3:::tracked-bucket/k",
+            )
+            is False
+        )
+
+    def test_event_name_without_arn_is_not_complete(self):
+        coverage = self._tracked_getobject()
+        assert (
+            coverage.is_complete_for(
+                resource_type="AWS::S3::Object",
+                region="eu-west-1",
+                event_name="GetObject",
+            )
+            is False
+        )
+
+    def test_all_restricted_dimensions_supplied_answers_true(self):
+        coverage = self._tracked_getobject()
+        assert (
+            coverage.is_complete_for(
+                resource_type="AWS::S3::Object",
+                region="eu-west-1",
+                arn="arn:aws:s3:::tracked-bucket/k",
+                event_name="GetObject",
+            )
+            is True
+        )
+
+    def test_event_source_restriction_without_query_value_fails_closed(self):
+        coverage = _verified(
+            selector_scope=_scope(
+                _group(SelectorCondition(FIELD_EVENT_SOURCE, SelectorOperator.EQUALS, "s3.amazonaws.com"))
+            )
+        )
+        assert coverage.is_complete_for(event_name="GetObject") is False
+        assert coverage.is_complete_for(event_name="GetObject", event_source="s3.amazonaws.com") is True
+
+    def test_read_only_restriction_without_query_value_fails_closed(self):
+        coverage = _verified(
+            selector_scope=_scope(_group(SelectorCondition(FIELD_READ_ONLY, SelectorOperator.EQUALS, True)))
+        )
+        assert coverage.is_complete_for(event_name="GetObject") is False
+        assert coverage.is_complete_for(event_name="GetObject", read_only=True) is True
+        assert coverage.is_complete_for(event_name="GetObject", read_only=False) is False
+
+
+# --------------------------------------------- review 2: advanced selectors
+
+
+class TestAdvancedSelectorFields:
+    """PR #8 review, finding 2: the full advanced-selector vocabulary is
+    representable, and fields the query cannot supply never certify."""
+
+    def test_user_identity_arn_narrows_by_principal(self):
+        """A trail recording only alice's events says nothing about bob's
+        silence — or about anyone's when the principal is unknown."""
+        coverage = _verified(
+            selector_scope=_scope(
+                _group(
+                    SelectorCondition(
+                        FIELD_USER_IDENTITY_ARN, SelectorOperator.EQUALS, "arn:aws:iam::1:user/alice"
+                    )
+                )
+            )
+        )
+        assert coverage.is_complete_for(principal_arn="arn:aws:iam::1:user/alice") is True
+        assert coverage.is_complete_for(principal_arn="arn:aws:iam::1:user/bob") is False
+        assert coverage.is_complete_for() is False  # principal not supplied
+
+    def test_unqueryable_fields_never_certify(self):
+        for field in (
+            FIELD_EVENT_TYPE,
+            FIELD_SESSION_CREDENTIAL_FROM_CONSOLE,
+            FIELD_ERROR_MESSAGE,
+            FIELD_USER_AGENT,
+            FIELD_RECIPIENT_ACCOUNT_ID,
+            FIELD_MANAGEMENT_EVENT,
+            FIELD_EVENT_ID,
+        ):
+            scope = _scope(_group(SelectorCondition(field, SelectorOperator.EQUALS, "anything")))
+            assert scope.certifies({FIELD_EVENT_NAME: "GetObject"}) is False, field
+
+    def test_unqueryable_field_makes_even_complete_coverage_answer_false(self):
+        coverage = _verified(
+            selector_scope=_scope(
+                _group(SelectorCondition(FIELD_EVENT_TYPE, SelectorOperator.EQUALS, "AwsApiCall"))
+            )
+        )
+        assert (
+            coverage.is_complete_for(
+                resource_type="AWS::S3::Object",
+                region="eu-west-1",
+                arn="arn:aws:s3:::b/k",
+                event_name="GetObject",
+                read_only=True,
+                principal_arn="arn:aws:iam::1:user/alice",
+                event_category="Data",
+            )
+            is False  # the eventType filter can never be verified -> not complete
+        )
+
+    def test_event_category_is_a_query_dimension(self):
+        coverage = _verified(
+            selector_scope=_scope(
+                _group(SelectorCondition(FIELD_EVENT_CATEGORY, SelectorOperator.EQUALS, "Data"))
+            )
+        )
+        assert coverage.is_complete_for(event_category="Data") is True
+        assert coverage.is_complete_for(event_category="Management") is False
+        assert coverage.is_complete_for() is False
+
+    def test_aws_region_condition_uses_the_region_dimension(self):
+        coverage = _verified(
+            selector_scope=_scope(
+                _group(SelectorCondition(FIELD_AWS_REGION, SelectorOperator.EQUALS, "eu-west-1"))
+            )
+        )
+        assert coverage.is_complete_for(region="eu-west-1") is True
+        assert coverage.is_complete_for(region="us-east-1") is False
+
+    def test_unknown_field_is_represented_and_fails_closed(self):
+        """CloudTrail may grow new fields; they parse, but never certify."""
+        condition = SelectorCondition("vpcEndpointId", SelectorOperator.EQUALS, "vpce-1")
+        assert condition.field == "vpcEndpointId"
+        scope = _scope(_group(condition))
+        assert scope.certifies({FIELD_EVENT_NAME: "GetObject"}) is False
+
+
+# --------------------------------------------- review 3: selector group logic
+
+
+class TestSelectorGroupLogic:
+    """PR #8 review, finding 3: selectors AND within a group, OR between
+    groups — cross-combinations must not certify."""
+
+    def _two_selectors(self) -> SelectorScope:
+        # selector A: bucket A + GetObject; selector B: bucket B + PutObject
+        return _scope(
+            _group(
+                SelectorCondition(FIELD_RESOURCES_ARN, SelectorOperator.STARTS_WITH, "arn:aws:s3:::bucket-a"),
+                SelectorCondition(FIELD_EVENT_NAME, SelectorOperator.EQUALS, "GetObject"),
+            ),
+            _group(
+                SelectorCondition(FIELD_RESOURCES_ARN, SelectorOperator.STARTS_WITH, "arn:aws:s3:::bucket-b"),
+                SelectorCondition(FIELD_EVENT_NAME, SelectorOperator.EQUALS, "PutObject"),
+            ),
+        )
+
+    def test_each_selectors_own_combination_certifies(self):
+        scope = self._two_selectors()
+        assert (
+            scope.certifies({FIELD_RESOURCES_ARN: "arn:aws:s3:::bucket-a/k", FIELD_EVENT_NAME: "GetObject"})
+            is True
+        )
+        assert (
+            scope.certifies({FIELD_RESOURCES_ARN: "arn:aws:s3:::bucket-b/k", FIELD_EVENT_NAME: "PutObject"})
+            is True
+        )
+
+    def test_cross_combination_does_not_certify(self):
+        """Bucket A + PutObject matches neither selector — the flattened
+        model the review rejected would have certified it."""
+        scope = self._two_selectors()
+        assert (
+            scope.certifies({FIELD_RESOURCES_ARN: "arn:aws:s3:::bucket-a/k", FIELD_EVENT_NAME: "PutObject"})
+            is False
+        )
+        assert (
+            scope.certifies({FIELD_RESOURCES_ARN: "arn:aws:s3:::bucket-b/k", FIELD_EVENT_NAME: "GetObject"})
+            is False
+        )
+
+    def test_unrelated_resource_does_not_certify(self):
+        scope = self._two_selectors()
+        assert (
+            scope.certifies({FIELD_RESOURCES_ARN: "arn:aws:s3:::bucket-c/k", FIELD_EVENT_NAME: "GetObject"})
+            is False
+        )
+
+    def test_cross_combination_stays_false_through_serialization(self):
+        original = self._two_selectors()
+        scope = SelectorScope.from_dict(json.loads(json.dumps(original.to_dict())))
+        assert (
+            scope.certifies({FIELD_RESOURCES_ARN: "arn:aws:s3:::bucket-a/k", FIELD_EVENT_NAME: "PutObject"})
+            is False
+        )
+        assert (
+            scope.certifies({FIELD_RESOURCES_ARN: "arn:aws:s3:::bucket-a/k", FIELD_EVENT_NAME: "GetObject"})
+            is True
+        )
+
+    def test_group_structure_is_preserved_in_the_document(self):
+        doc = self._two_selectors().to_dict()
+        assert len(doc["groups"]) == 2
+        (group_a, group_b) = doc["groups"]
+        assert {condition["field"] for condition in group_a["conditions"]} == {
+            "resources.ARN",
+            "eventName",
+        }
+        assert group_b["conditions"][1]["value"] == "PutObject"
+
+    def test_is_complete_for_respects_group_logic(self):
+        coverage = _verified(selector_scope=self._two_selectors())
+        common = {"resource_type": "AWS::S3::Object", "region": "eu-west-1"}
+        assert (
+            coverage.is_complete_for(arn="arn:aws:s3:::bucket-a/k", event_name="GetObject", **common) is True
+        )
+        assert (
+            coverage.is_complete_for(arn="arn:aws:s3:::bucket-b/k", event_name="PutObject", **common) is True
+        )
+        assert (
+            coverage.is_complete_for(arn="arn:aws:s3:::bucket-a/k", event_name="PutObject", **common) is False
+        )
 
 
 # --------------------------------------------------------------- consistency
@@ -443,12 +763,18 @@ class TestIsCompleteFor:
         )
 
     def test_partial_coverage_is_complete_only_inside_its_scope(self):
-        """The review's exact scenario: same region and resource type, but the
-        trail's selector records only one bucket — the other bucket's silence
-        proves nothing."""
+        """The first review's scenario: same region and resource type, but
+        the trail's selector records only one bucket — the other bucket's
+        silence proves nothing."""
         coverage = _verified(
             status=CoverageStatus.PARTIAL,
-            selector_scope=SelectorScope(resource_arns=["arn:aws:s3:::tracked-bucket"]),
+            selector_scope=_scope(
+                _group(
+                    SelectorCondition(
+                        FIELD_RESOURCES_ARN, SelectorOperator.STARTS_WITH, "arn:aws:s3:::tracked-bucket"
+                    )
+                )
+            ),
         )
         common = {"resource_type": "AWS::S3::Object", "region": "eu-west-1"}
         assert coverage.is_complete_for(arn="arn:aws:s3:::tracked-bucket/key", **common) is True
@@ -458,9 +784,13 @@ class TestIsCompleteFor:
         coverage = _verified()
         assert coverage.is_complete_for(resource_type="AWS::Lambda::Function") is False
         assert coverage.is_complete_for(region="us-east-1") is False
-        write_only = _verified(selector_scope=SelectorScope(read_write=ReadWriteType.WRITE_ONLY))
-        assert write_only.is_complete_for(read_only=True) is False
+        write_only = _verified(
+            selector_scope=_scope(
+                _group(SelectorCondition(FIELD_READ_ONLY, SelectorOperator.EQUALS, "false"))
+            )
+        )
         assert write_only.is_complete_for(read_only=False) is True
+        assert write_only.is_complete_for(read_only=True) is False
 
     def test_incomplete_window_answers_false(self):
         coverage = EventCoverage(
@@ -484,16 +814,48 @@ class TestSelectorScopeSerialization:
     def test_coverage_block_serializes_the_scope_when_present(self):
         coverage = EventCoverage(
             status=CoverageStatus.PARTIAL,
-            selector_scope=SelectorScope(resource_arns=["arn:aws:s3:::tracked-bucket"]),
+            selector_scope=_scope(
+                _group(
+                    SelectorCondition(
+                        FIELD_RESOURCES_ARN, SelectorOperator.STARTS_WITH, "arn:aws:s3:::tracked-bucket"
+                    ),
+                    SelectorCondition(FIELD_EVENT_NAME, SelectorOperator.EQUALS, "GetObject"),
+                )
+            ),
         )
-        doc = coverage.to_dict()
-        assert doc["selector_scope"]["resource_arns"] == ["arn:aws:s3:::tracked-bucket"]
-        assert doc["selector_scope"]["read_write"] == "All"
+        assert coverage.to_dict()["selector_scope"] == {
+            "groups": [
+                {
+                    "conditions": [
+                        {
+                            "field": "resources.ARN",
+                            "operator": "StartsWith",
+                            "value": "arn:aws:s3:::tracked-bucket",
+                        },
+                        {"field": "eventName", "operator": "Equals", "value": "GetObject"},
+                    ]
+                }
+            ]
+        }
 
     def test_absent_scope_leaves_the_agreed_block_unchanged(self):
         assert "selector_scope" not in EventCoverage(status=CoverageStatus.PARTIAL).to_dict()
 
+    def test_unrestricted_scope_serializes_as_empty_groups(self):
+        # "inspected, nothing filtered" stays distinguishable from None
+        # ("never inspected"), which serializes to no key at all
+        doc = EventCoverage(status=CoverageStatus.PARTIAL, selector_scope=SelectorScope()).to_dict()
+        assert doc["selector_scope"] == {"groups": []}
+
     def test_log_coverage_with_selector_scope_round_trips(self):
+        scope = _scope(
+            _group(
+                SelectorCondition(
+                    FIELD_RESOURCES_ARN, SelectorOperator.STARTS_WITH, "arn:aws:s3:::tracked-bucket"
+                ),
+                SelectorCondition(FIELD_EVENT_NAME, SelectorOperator.EQUALS, "GetObject"),
+            )
+        )
         log = ActivityLog(
             window=ActivityWindow(start=NOW, end=NOW, lookback_days=30),
             events=[],
@@ -504,11 +866,23 @@ class TestSelectorScopeSerialization:
                     resource_types=["AWS::S3::Object"],
                     regions=["eu-west-1"],
                     window_complete=True,
-                    selector_scope=SelectorScope(resource_arns=["arn:aws:s3:::tracked-bucket"]),
+                    selector_scope=scope,
                 ),
             ),
         )
         reloaded = json.loads(json.dumps(log.to_dict()))
-        scope = reloaded["coverage"]["data_events"]["selector_scope"]
-        assert scope["resource_arns"] == ["arn:aws:s3:::tracked-bucket"]
-        assert scope["read_write"] == "All"
+        scope_doc = reloaded["coverage"]["data_events"]["selector_scope"]
+        assert scope_doc["groups"][0]["conditions"][0]["field"] == "resources.ARN"
+        rebuilt = SelectorScope.from_dict(scope_doc)
+        assert (
+            rebuilt.certifies(
+                {FIELD_RESOURCES_ARN: "arn:aws:s3:::tracked-bucket/k", FIELD_EVENT_NAME: "GetObject"}
+            )
+            is True
+        )
+        assert (
+            rebuilt.certifies(
+                {FIELD_RESOURCES_ARN: "arn:aws:s3:::tracked-bucket/k", FIELD_EVENT_NAME: "PutObject"}
+            )
+            is False
+        )

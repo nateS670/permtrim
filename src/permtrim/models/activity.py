@@ -23,13 +23,18 @@ Design notes
   when the relevant event category, resource types and time window are
   verifiably covered — otherwise it may simply mean the source was never
   enabled (fail-closed; the analyzer consumes this in Task 8.5). Coverage
-  additionally carries the trail-side :class:`SelectorScope` (what the
-  user's event selectors actually let through), rejects contradictory
-  status/window combinations at construction, and answers per-usage
-  completeness via ``EventCoverage.is_complete_for`` — record existence
-  for a covered type+region does not prove a *specific* resource was
-  captured, because selectors can pin or exclude single ARN prefixes,
-  event sources/names, or read/write calls.
+  additionally carries the trail-side selectors (:class:`SelectorScope` —
+  what they verifiably let through), rejects contradictory status/window
+  combinations at construction, and answers per-usage completeness via
+  ``EventCoverage.is_complete_for``. Selector conditions use CloudTrail's
+  generic ``field``/``operator``/``value`` shape so the whole
+  advanced-selector vocabulary (ARN prefixes, eventSource/eventName,
+  eventType, readOnly, ``userIdentity.arn``, …) is representable; each
+  selector's conditions AND together while selectors OR, and a dimension
+  the selector narrows but the caller cannot supply answers "not complete"
+  (fail-closed) — record existence for a covered type+region proves
+  nothing about a resource, action or identity the selectors may have
+  filtered out.
 * All Task 8 fields are optional and serialize **only when set**: objects
   built before Task 8 (and snapshots without a ``coverage`` block) keep
   producing exactly the same JSON as before.
@@ -37,6 +42,7 @@ Design notes
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
@@ -49,12 +55,28 @@ __all__ = [
     "ActivityEvent",
     "UsageSummary",
     "CoverageStatus",
-    "ReadWriteType",
+    "SelectorOperator",
+    "SelectorCondition",
+    "SelectorGroup",
     "SelectorScope",
     "EventCoverage",
     "ActivityCoverage",
     "ActivityLog",
     "summarize_usage",
+    "FIELD_EVENT_CATEGORY",
+    "FIELD_EVENT_SOURCE",
+    "FIELD_EVENT_NAME",
+    "FIELD_EVENT_TYPE",
+    "FIELD_RESOURCES_ARN",
+    "FIELD_READ_ONLY",
+    "FIELD_USER_IDENTITY_ARN",
+    "FIELD_SESSION_CREDENTIAL_FROM_CONSOLE",
+    "FIELD_ERROR_MESSAGE",
+    "FIELD_USER_AGENT",
+    "FIELD_RECIPIENT_ACCOUNT_ID",
+    "FIELD_AWS_REGION",
+    "FIELD_MANAGEMENT_EVENT",
+    "FIELD_EVENT_ID",
 ]
 
 
@@ -220,113 +242,184 @@ class CoverageStatus(str, Enum):
     NOT_CONFIGURED = "not_configured"
 
 
-class ReadWriteType(str, Enum):
-    """Read/write dimension of a CloudTrail event selector.
+class SelectorOperator(str, Enum):
+    """Operators of CloudTrail advanced event selectors."""
 
-    Mirrors CloudTrail's ``ReadWriteType``: ``All`` records every call,
-    ``ReadOnly`` only read-like ones (``GetObject``) and ``WriteOnly``
-    only write-like ones (``PutObject``).
+    EQUALS = "Equals"
+    NOT_EQUALS = "NotEquals"
+    STARTS_WITH = "StartsWith"
+    NOT_STARTS_WITH = "NotStartsWith"
+    ENDS_WITH = "EndsWith"
+    NOT_ENDS_WITH = "NotEndsWith"
+
+
+# CloudTrail's advanced-selector field names. The vocabulary grows over
+# time, so ``SelectorCondition.field`` is a free string: unknown fields are
+# representable but can never be certified against a query (fail-closed).
+FIELD_EVENT_CATEGORY = "eventCategory"
+FIELD_EVENT_SOURCE = "eventSource"
+FIELD_EVENT_NAME = "eventName"
+FIELD_EVENT_TYPE = "eventType"
+FIELD_RESOURCES_ARN = "resources.ARN"
+FIELD_READ_ONLY = "readOnly"
+FIELD_USER_IDENTITY_ARN = "userIdentity.arn"
+FIELD_SESSION_CREDENTIAL_FROM_CONSOLE = "sessionCredentialFromConsole"
+FIELD_ERROR_MESSAGE = "errorMessage"
+FIELD_USER_AGENT = "userAgent"
+FIELD_RECIPIENT_ACCOUNT_ID = "recipientAccountId"
+FIELD_AWS_REGION = "awsRegion"
+FIELD_MANAGEMENT_EVENT = "managementEvent"
+FIELD_EVENT_ID = "eventID"
+
+
+def _coerce_bool(value: str) -> bool | None:
+    """Case-insensitive ``"true""/""false"" coercion (else ``None``)."""
+    if value.lower() == "true":
+        return True
+    if value.lower() == "false":
+        return False
+    return None
+
+
+@dataclass(frozen=True)
+class SelectorCondition:
+    """One CloudTrail advanced-selector term: ``field`` / ``operator`` / ``value``.
+
+    ``operator`` accepts CloudTrail's names case-insensitively and is
+    normalized to :class:`SelectorOperator`; anything unknown is kept as
+    the raw string and never certifies (fail-closed). Boolean values
+    (``readOnly``, ``sessionCredentialFromConsole``) are normalized to
+    ``"true"``/``"false"``.
     """
 
-    ALL = "All"
-    READ_ONLY = "ReadOnly"
-    WRITE_ONLY = "WriteOnly"
-
-
-@dataclass
-class SelectorScope:
-    """What a source's event selectors actually let through (post-filtering).
-
-    CloudTrail selectors narrow event capture beyond region and resource
-    type: they can keep only certain ARN prefixes (``resources.ARN``),
-    certain ``eventSource``/``eventName`` values, or only read/write calls.
-    A record existing for *one* bucket of a covered type in a covered
-    region therefore does not mean every resource is covered — the
-    analyzer must be able to ask whether *this* ARN or action was
-    verifiably captured.
-
-    Semantics (mirroring CloudTrail's ``StartsWith``/``Equals`` terms):
-
-    * empty include/exclude lists mean "no restriction on that dimension";
-    * ``resource_arns`` / ``exclude_resource_arns`` hold ARN *prefixes*;
-    * exclusion always wins over inclusion, so a selector covering all S3
-      *except* one bucket stays expressible — that bucket would otherwise
-      silently look covered (fail-closed).
-    """
-
-    read_write: ReadWriteType = ReadWriteType.ALL
-    resource_arns: list[str] = field(default_factory=list)
-    event_sources: list[str] = field(default_factory=list)
-    event_names: list[str] = field(default_factory=list)
-    exclude_resource_arns: list[str] = field(default_factory=list)
-    exclude_event_sources: list[str] = field(default_factory=list)
-    exclude_event_names: list[str] = field(default_factory=list)
+    field: str
+    operator: SelectorOperator | str
+    value: str | bool
 
     def __post_init__(self) -> None:
-        # Tolerate raw CloudTrail strings ("All"/"ReadOnly"/"WriteOnly");
-        # unknown values raise from the enum lookup (fail-closed).
-        if isinstance(self.read_write, str) and not isinstance(self.read_write, ReadWriteType):
-            self.read_write = ReadWriteType(self.read_write)
-
-    def is_unrestricted(self) -> bool:
-        """True when the selector keeps every event of the covered types."""
-        return (
-            self.read_write is ReadWriteType.ALL
-            and not self.resource_arns
-            and not self.event_sources
-            and not self.event_names
-            and not self.exclude_resource_arns
-            and not self.exclude_event_sources
-            and not self.exclude_event_names
-        )
-
-    def covers_arn(self, arn: str) -> bool:
-        """Whether an event on ``arn`` passes the selector's ARN terms."""
-        if any(arn.startswith(prefix) for prefix in self.exclude_resource_arns):
-            return False
-        if not self.resource_arns:
-            return True
-        return any(arn.startswith(prefix) for prefix in self.resource_arns)
-
-    def covers_event(
-        self,
-        *,
-        event_source: str | None = None,
-        event_name: str | None = None,
-        read_only: bool | None = None,
-    ) -> bool:
-        """Whether an event matching the given facts passes the selector.
-
-        ``event_source``/``event_name`` are compared for equality; dimensions
-        left as ``None`` are not checked on this call.
-        """
-        if event_source is not None:
-            if event_source in self.exclude_event_sources:
-                return False
-            if self.event_sources and event_source not in self.event_sources:
-                return False
-        if event_name is not None:
-            if event_name in self.exclude_event_names:
-                return False
-            if self.event_names and event_name not in self.event_names:
-                return False
-        if read_only is not None:
-            if self.read_write is ReadWriteType.READ_ONLY and not read_only:
-                return False
-            if self.read_write is ReadWriteType.WRITE_ONLY and read_only:
-                return False
-        return True
+        if not isinstance(self.operator, SelectorOperator):
+            lowered = str(self.operator).lower()
+            for known in SelectorOperator:
+                if known.value.lower() == lowered:
+                    object.__setattr__(self, "operator", known)
+                    break
+        if isinstance(self.value, bool):
+            object.__setattr__(self, "value", "true" if self.value else "false")
 
     def to_dict(self) -> dict[str, Any]:
-        return {
-            "read_write": self.read_write.value,
-            "resource_arns": list(self.resource_arns),
-            "event_sources": list(self.event_sources),
-            "event_names": list(self.event_names),
-            "exclude_resource_arns": list(self.exclude_resource_arns),
-            "exclude_event_sources": list(self.exclude_event_sources),
-            "exclude_event_names": list(self.exclude_event_names),
-        }
+        operator = self.operator.value if isinstance(self.operator, SelectorOperator) else str(self.operator)
+        return {"field": self.field, "operator": operator, "value": self.value}
+
+    @classmethod
+    def from_dict(cls, doc: Mapping[str, Any]) -> SelectorCondition:
+        return cls(field=str(doc["field"]), operator=doc["operator"], value=doc["value"])
+
+
+def _condition_holds(condition: SelectorCondition, query: Mapping[str, Any]) -> bool:
+    """Whether ``query`` *proves* that one condition lets the usage through.
+
+    Fails closed both ways: a condition on a dimension the query does not
+    supply (absent or ``None``) is not satisfied, and neither is an
+    operator that is not understood.
+    """
+    if condition.field not in query or query[condition.field] is None:
+        return False  # the selector narrows this dimension; the query does not supply it
+    if not isinstance(condition.operator, SelectorOperator):
+        return False  # unknown operator — cannot be evaluated
+    actual = query[condition.field]
+    expected = str(condition.value)
+    if condition.field == FIELD_READ_ONLY:
+        wanted = _coerce_bool(expected)
+        if wanted is None or not isinstance(actual, bool):
+            return False
+        if condition.operator is SelectorOperator.EQUALS:
+            return actual is wanted
+        if condition.operator is SelectorOperator.NOT_EQUALS:
+            return actual is not wanted
+        return False
+    if not isinstance(actual, str):
+        return False
+    if condition.operator is SelectorOperator.EQUALS:
+        return actual == expected
+    if condition.operator is SelectorOperator.NOT_EQUALS:
+        return actual != expected
+    if condition.operator is SelectorOperator.STARTS_WITH:
+        return actual.startswith(expected)
+    if condition.operator is SelectorOperator.NOT_STARTS_WITH:
+        return not actual.startswith(expected)
+    if condition.operator is SelectorOperator.ENDS_WITH:
+        return actual.endswith(expected)
+    if condition.operator is SelectorOperator.NOT_ENDS_WITH:
+        return not actual.endswith(expected)
+    return False
+
+
+@dataclass(frozen=True)
+class SelectorGroup:
+    """One selector's terms — AND semantics inside the group.
+
+    CloudTrail records an event when it matches ANY of a trail's event
+    selectors, and *all* conditions inside one selector must hold.
+    Flattening several selectors into shared lists would silently certify
+    cross-combinations (one selector's bucket + the other selector's
+    action), so each selector stays its own group.
+    """
+
+    conditions: tuple[SelectorCondition, ...] = ()
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "conditions", tuple(self.conditions))
+
+    def certifies(self, query: Mapping[str, Any]) -> bool:
+        """Whether the query proves *every* condition lets the usage through."""
+        return all(_condition_holds(condition, query) for condition in self.conditions)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"conditions": [condition.to_dict() for condition in self.conditions]}
+
+    @classmethod
+    def from_dict(cls, doc: Mapping[str, Any]) -> SelectorGroup:
+        return cls(
+            conditions=tuple(SelectorCondition.from_dict(entry) for entry in doc.get("conditions", []))
+        )
+
+
+@dataclass(frozen=True)
+class SelectorScope:
+    """What a source's event selectors verifiably let through.
+
+    ``groups`` mirrors CloudTrail's selector list: an event is recorded
+    when it matches any group (OR). No group carrying a condition means
+    the selectors were inspected and nothing was filtered;
+    ``EventCoverage.selector_scope is None`` means they were never
+    inspected, which fails closed.
+    """
+
+    groups: tuple[SelectorGroup, ...] = ()
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "groups", tuple(self.groups))
+
+    def is_unrestricted(self) -> bool:
+        """True when no selector narrows anything (every event is captured)."""
+        return not any(group.conditions for group in self.groups)
+
+    def certifies(self, query: Mapping[str, Any]) -> bool:
+        """Whether the selectors provably captured a usage matching ``query``.
+
+        ``query`` maps CloudTrail field names to the usage's values; a
+        dimension the caller cannot supply must be absent or ``None`` —
+        any condition on it then fails, so a selector known to narrow that
+        dimension never certifies (fail-closed).
+        """
+        return self.is_unrestricted() or any(group.certifies(query) for group in self.groups)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"groups": [group.to_dict() for group in self.groups]}
+
+    @classmethod
+    def from_dict(cls, doc: Mapping[str, Any]) -> SelectorScope:
+        return cls(groups=tuple(SelectorGroup.from_dict(entry) for entry in doc.get("groups", [])))
 
 
 @dataclass
@@ -339,12 +432,14 @@ class EventCoverage:
     completeness guarantee, or an invisible data source would turn
     unused-looking grants into removable ones.
 
-    ``selector_scope`` records what the source's event selectors let
-    through; ``None`` (the default) means the scope was never inspected, and
-    ``is_complete_for`` then refuses to answer "complete", because record
-    existence for the right type in the right region does not prove the
-    *specific* resource was captured. An explicitly unrestricted scope is
-    recorded evidence that nothing was filtered.
+    ``selector_scope`` records what the source's event selectors
+    verifiably let through (CloudTrail advanced selectors: one group per
+    selector, conditions AND within a group, groups OR); ``None`` (the
+    default) means the scope was never inspected, and ``is_complete_for``
+    then refuses to answer "complete", because record existence for the
+    right type in the right region does not prove the *specific*
+    resource, action or identity was captured. An explicitly
+    unrestricted scope is recorded evidence that nothing was filtered.
 
     Contradictory combinations raise ``ValueError`` at construction: status
     ``complete`` requires ``window_complete=True``, and no unverified status
@@ -383,31 +478,27 @@ class EventCoverage:
         event_source: str | None = None,
         event_name: str | None = None,
         read_only: bool | None = None,
+        principal_arn: str | None = None,
+        event_category: str | None = None,
     ) -> bool:
         """Whether this coverage verifiably extends to the given usage.
 
         A ``partial`` coverage is still *complete for* the specific ARNs,
-        regions, actions and read/write-ness its verified scope includes —
-        that is the point of carrying the selector scope. Every dimension
-        the caller passes is checked; omitted dimensions are skipped.
-        Fails closed: an unverified status, an incomplete window, a missing
-        selector scope or an uncovered dimension answers ``False``, and a
-        ``partial`` coverage without any dimension answers ``False`` too
-        (it is only ever complete *for* something).
+        actions and identities its verified selector scope includes — that
+        is the point of carrying the scope. Fails closed: an unverified
+        status, an incomplete window, a missing selector scope, an
+        uncovered type/region, or a dimension the selector narrows but
+        this call does not supply answers ``False`` — a trail recording
+        only one bucket must not verify another, and a trail filtering by
+        ``userIdentity.arn`` must not verify a principal it never named.
+        Dimensions no selector narrows are unconstrained and need not be
+        supplied; conditions on fields outside these parameters
+        (``eventType``, ``userAgent``, ``errorMessage``, …) can never be
+        certified, so such trails always answer ``False`` — by design.
         """
         if self.status not in (CoverageStatus.COMPLETE, CoverageStatus.PARTIAL):
             return False
         if not self.window_complete:
-            return False
-        asked = (
-            resource_type is not None
-            or region is not None
-            or arn is not None
-            or event_source is not None
-            or event_name is not None
-            or read_only is not None
-        )
-        if not asked and self.status is not CoverageStatus.COMPLETE:
             return False
         if self.selector_scope is None:
             return False
@@ -415,11 +506,28 @@ class EventCoverage:
             return False
         if region is not None and region not in self.regions:
             return False
-        if arn is not None and not self.selector_scope.covers_arn(arn):
-            return False
-        return self.selector_scope.covers_event(
-            event_source=event_source, event_name=event_name, read_only=read_only
+        dimensions = (
+            resource_type,
+            region,
+            arn,
+            event_source,
+            event_name,
+            read_only,
+            principal_arn,
+            event_category,
         )
+        if not any(value is not None for value in dimensions) and self.status is not CoverageStatus.COMPLETE:
+            return False
+        query: dict[str, Any] = {
+            FIELD_RESOURCES_ARN: arn,
+            FIELD_EVENT_SOURCE: event_source,
+            FIELD_EVENT_NAME: event_name,
+            FIELD_READ_ONLY: read_only,
+            FIELD_USER_IDENTITY_ARN: principal_arn,
+            FIELD_EVENT_CATEGORY: event_category,
+            FIELD_AWS_REGION: region,
+        }
+        return self.selector_scope.certifies(query)
 
     def to_dict(self) -> dict[str, Any]:
         doc: dict[str, Any] = {
