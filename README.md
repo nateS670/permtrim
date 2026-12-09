@@ -1,4 +1,3 @@
-
 # permtrim
 
 **LLM-Powered Multi-Cloud IAM Least-Privilege Detector & Automatic Tightener**
@@ -195,7 +194,7 @@ code with a local LLM (Ollama / Llama-3):
  │  AWS IAM   │──policy snapshot─▶│              │───────────────▶│  Analyzer   │─┐
  │ (boto3)    │                   │  collectors  │                │ (Task 2 ✅) │ │ excess
  └────────────┘                   │ (Task 1 ✅) │                └─────────────┘ │ perms
- ┌────────────┐  CloudTrail       │              │                ┌─────────────┐ ▼
+ ┌────────────┐  CloudTrail        │              │                ┌─────────────┐ ▼
  │ CloudTrail │──activity logs───▶│              │                │  Graph DB   │ findings
  │ lookup     │                   └──────────────┘                │  (Task 3)   │
  └────────────┘                          ▲                       └─────────────┘
@@ -282,7 +281,7 @@ AWS authentication uses the standard boto3 chain. The **read-only** IAM
 permissions needed for the collection account:
 
 ```
-stts:GetCallerIdentity
+sts:GetCallerIdentity
 iam:GetAccountAuthorizationDetails
 iam:GetPolicy
 iam:GetPolicyVersion
