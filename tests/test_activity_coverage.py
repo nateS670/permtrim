@@ -16,13 +16,21 @@ Pins the properties agreed in the Task 8 design and the PR #8 reviews:
    defaults to ``False``.
 4. **Selector scope** — the trail-side narrowing is represented with
    CloudTrail's own advanced-selector vocabulary (``field``/``operator``/
-   ``value`` conditions; AND within a selector group, OR between groups),
-   because record existence for a covered type+region does not prove a
-   *specific* resource, action or identity was captured.
+   ``value`` conditions; CloudTrail's per-field combination inside a
+   group, OR between groups), because record existence for a covered
+   type+region does not prove a *specific* resource, action or identity
+   was captured.
 5. **Fail-closed verification** — contradictory status/window combinations
    raise at construction; a dimension a selector narrows but the query
    does not supply answers ``False``; conditions on fields the query
    cannot supply (``eventType``, ``userAgent``, …) never certify.
+6. **Third-review fixes** — ``resources.type`` is a query dimension (real
+   AWS data-event selectors require it); several values for the same
+   field combine CloudTrail-style (SELECT operators OR among themselves,
+   DESELECT operators AND, and the two sets AND together); an empty
+   scope stays the positive "inspected, nothing filtered" claim — a
+   source with nothing selected is ``not_configured``, never an empty
+   scope (Task 8.4 must keep the two apart).
 """
 
 from __future__ import annotations
@@ -44,6 +52,7 @@ from permtrim.models import (
     FIELD_READ_ONLY,
     FIELD_RECIPIENT_ACCOUNT_ID,
     FIELD_RESOURCES_ARN,
+    FIELD_RESOURCES_TYPE,
     FIELD_SESSION_CREDENTIAL_FROM_CONSOLE,
     FIELD_USER_AGENT,
     FIELD_USER_IDENTITY_ARN,
@@ -703,6 +712,260 @@ class TestSelectorGroupLogic:
         assert (
             coverage.is_complete_for(arn="arn:aws:s3:::bucket-a/k", event_name="PutObject", **common) is False
         )
+
+
+# ------------------------------------------- review 4: resources.type queries
+
+
+class TestResourcesTypeQueries:
+    """PR #8 review, third round, finding 1: ``resources.type`` is a
+    required part of real AWS data-event selectors, so the
+    ``resource_type`` parameter must reach the selector query (as
+    CloudTrail's ``resources.type`` field) — not only the verified
+    resource-type list."""
+
+    def _aws_s3_data_selector(self) -> SelectorScope:
+        """AWS's own S3 data-event selector shape: eventCategory,
+        resources.type, resources.ARN and eventName in ONE selector."""
+        return _scope(
+            _group(
+                SelectorCondition(FIELD_EVENT_CATEGORY, SelectorOperator.EQUALS, "Data"),
+                SelectorCondition(FIELD_RESOURCES_TYPE, SelectorOperator.EQUALS, "AWS::S3::Object"),
+                SelectorCondition(
+                    FIELD_RESOURCES_ARN, SelectorOperator.STARTS_WITH, "arn:aws:s3:::tracked-bucket/"
+                ),
+                SelectorCondition(FIELD_EVENT_NAME, SelectorOperator.EQUALS, "GetObject"),
+            )
+        )
+
+    def test_real_s3_data_selector_certifies_the_matching_query(self):
+        scope = self._aws_s3_data_selector()
+        assert (
+            scope.certifies(
+                {
+                    FIELD_EVENT_CATEGORY: "Data",
+                    FIELD_RESOURCES_TYPE: "AWS::S3::Object",
+                    FIELD_RESOURCES_ARN: "arn:aws:s3:::tracked-bucket/k",
+                    FIELD_EVENT_NAME: "GetObject",
+                }
+            )
+            is True
+        )
+
+    def test_the_missing_resource_type_dimension_fails_closed(self):
+        # before the fix this real AWS selector could never certify: the
+        # query carried no resources.type key at all
+        scope = self._aws_s3_data_selector()
+        assert (
+            scope.certifies(
+                {
+                    FIELD_EVENT_CATEGORY: "Data",
+                    FIELD_RESOURCES_ARN: "arn:aws:s3:::tracked-bucket/k",
+                    FIELD_EVENT_NAME: "GetObject",
+                }
+            )
+            is False
+        )
+        assert (
+            scope.certifies(
+                {
+                    FIELD_EVENT_CATEGORY: "Data",
+                    FIELD_RESOURCES_TYPE: "AWS::Lambda::Function",
+                    FIELD_RESOURCES_ARN: "arn:aws:s3:::tracked-bucket/k",
+                    FIELD_EVENT_NAME: "GetObject",
+                }
+            )
+            is False
+        )
+
+    def test_resources_type_alone_narrows(self):
+        scope = _scope(
+            _group(SelectorCondition(FIELD_RESOURCES_TYPE, SelectorOperator.EQUALS, "AWS::S3::Object"))
+        )
+        assert scope.certifies({FIELD_RESOURCES_TYPE: "AWS::S3::Object"}) is True
+        assert scope.certifies({FIELD_RESOURCES_TYPE: "AWS::Lambda::Function"}) is False
+
+    def test_the_reviewers_exact_scenario_certifies_end_to_end(self):
+        """The review's headline scenario: a real AWS S3 data-event
+        selector, every other dimension correct — ``resources.type`` was
+        the only missing piece, and with it the usage certifies."""
+        coverage = _verified(
+            status=CoverageStatus.PARTIAL,
+            selector_scope=self._aws_s3_data_selector(),
+        )
+        assert (
+            coverage.is_complete_for(
+                resource_type="AWS::S3::Object",
+                region="eu-west-1",
+                arn="arn:aws:s3:::tracked-bucket/k",
+                event_name="GetObject",
+                event_category="Data",
+            )
+            is True
+        )
+
+    def test_end_to_end_without_resource_type_fails_closed(self):
+        coverage = _verified(
+            status=CoverageStatus.PARTIAL,
+            selector_scope=self._aws_s3_data_selector(),
+        )
+        assert (
+            coverage.is_complete_for(
+                region="eu-west-1",
+                arn="arn:aws:s3:::tracked-bucket/k",
+                event_name="GetObject",
+                event_category="Data",
+            )
+            is False
+        )
+
+
+# ------------------------------------ review 4: same-field multi-value logic
+
+
+class TestMultiValueFieldLogic:
+    """PR #8 review, third round, finding 2: several values for the same
+    field combine per CloudTrail's documented rule — SELECT operators
+    (Equals/StartsWith/EndsWith) OR among themselves, DESELECT operators
+    (NotEquals/NotStartsWith/NotEndsWith) AND among themselves, and the
+    SELECT and DESELECT sets AND together."""
+
+    def test_multiple_selects_on_one_field_or(self):
+        scope = _scope(
+            _group(
+                SelectorCondition(FIELD_RESOURCES_TYPE, SelectorOperator.EQUALS, "AWS::S3::Object"),
+                SelectorCondition(FIELD_RESOURCES_TYPE, SelectorOperator.EQUALS, "AWS::Lambda::Function"),
+            )
+        )
+        assert scope.certifies({FIELD_RESOURCES_TYPE: "AWS::S3::Object"}) is True
+        assert scope.certifies({FIELD_RESOURCES_TYPE: "AWS::Lambda::Function"}) is True
+        assert scope.certifies({FIELD_RESOURCES_TYPE: "AWS::DynamoDB::Table"}) is False
+        assert scope.certifies({}) is False  # type not supplied — fail closed
+
+    def test_selects_and_deselects_on_one_field_and(self):
+        # "both public buckets, minus one secret prefix": selects OR,
+        # deselects AND, and the two sets AND together
+        scope = _scope(
+            _group(
+                SelectorCondition(FIELD_RESOURCES_ARN, SelectorOperator.STARTS_WITH, "arn:aws:s3:::a"),
+                SelectorCondition(FIELD_RESOURCES_ARN, SelectorOperator.STARTS_WITH, "arn:aws:s3:::b"),
+                SelectorCondition(
+                    FIELD_RESOURCES_ARN, SelectorOperator.NOT_STARTS_WITH, "arn:aws:s3:::a/secret"
+                ),
+            )
+        )
+        assert scope.certifies({FIELD_RESOURCES_ARN: "arn:aws:s3:::a/file"}) is True
+        assert scope.certifies({FIELD_RESOURCES_ARN: "arn:aws:s3:::b/file"}) is True
+        assert scope.certifies({FIELD_RESOURCES_ARN: "arn:aws:s3:::a/secret/key"}) is False
+        assert scope.certifies({FIELD_RESOURCES_ARN: "arn:aws:s3:::c/file"}) is False
+
+    def test_multiple_deselects_on_one_field_and(self):
+        scope = _scope(
+            _group(
+                SelectorCondition(FIELD_EVENT_SOURCE, SelectorOperator.NOT_EQUALS, "s3.amazonaws.com"),
+                SelectorCondition(FIELD_EVENT_SOURCE, SelectorOperator.NOT_STARTS_WITH, "lambda"),
+            )
+        )
+        assert scope.certifies({FIELD_EVENT_SOURCE: "dynamodb.amazonaws.com"}) is True
+        assert scope.certifies({FIELD_EVENT_SOURCE: "s3.amazonaws.com"}) is False
+        assert scope.certifies({FIELD_EVENT_SOURCE: "lambda.amazonaws.com"}) is False
+
+    def test_different_fields_still_and(self):
+        scope = _scope(
+            _group(
+                SelectorCondition(FIELD_EVENT_CATEGORY, SelectorOperator.EQUALS, "Data"),
+                SelectorCondition(FIELD_RESOURCES_TYPE, SelectorOperator.EQUALS, "AWS::S3::Object"),
+                SelectorCondition(FIELD_RESOURCES_TYPE, SelectorOperator.EQUALS, "AWS::Lambda::Function"),
+            )
+        )
+        # the OR happens per field, never across fields
+        assert (
+            scope.certifies({FIELD_EVENT_CATEGORY: "Data", FIELD_RESOURCES_TYPE: "AWS::S3::Object"}) is True
+        )
+        assert (
+            scope.certifies({FIELD_EVENT_CATEGORY: "Data", FIELD_RESOURCES_TYPE: "AWS::Lambda::Function"})
+            is True
+        )
+        assert (
+            scope.certifies({FIELD_EVENT_CATEGORY: "Management", FIELD_RESOURCES_TYPE: "AWS::S3::Object"})
+            is False
+        )
+
+    def test_unknown_operator_in_a_multi_value_field_fails_closed(self):
+        scope = _scope(
+            _group(
+                SelectorCondition(FIELD_EVENT_NAME, SelectorOperator.EQUALS, "GetObject"),
+                SelectorCondition(FIELD_EVENT_NAME, "Contains", "Put"),
+            )
+        )
+        assert scope.certifies({FIELD_EVENT_NAME: "GetObject"}) is False
+
+    def test_multi_value_selects_certify_end_to_end(self):
+        """A trail data-event-selecting two resource types certifies a
+        query for either — the all()-over-conditions reading the review
+        rejected would have answered False (a false negative)."""
+        coverage = EventCoverage(
+            status=CoverageStatus.PARTIAL,
+            resource_types=["AWS::S3::Object", "AWS::Lambda::Function"],
+            regions=["eu-west-1"],
+            window_complete=True,
+            selector_scope=_scope(
+                _group(
+                    SelectorCondition(FIELD_EVENT_CATEGORY, SelectorOperator.EQUALS, "Data"),
+                    SelectorCondition(FIELD_RESOURCES_TYPE, SelectorOperator.EQUALS, "AWS::S3::Object"),
+                    SelectorCondition(FIELD_RESOURCES_TYPE, SelectorOperator.EQUALS, "AWS::Lambda::Function"),
+                )
+            ),
+        )
+        common = {"region": "eu-west-1", "event_category": "Data"}
+        assert coverage.is_complete_for(resource_type="AWS::S3::Object", **common) is True
+        assert coverage.is_complete_for(resource_type="AWS::Lambda::Function", **common) is True
+        assert coverage.is_complete_for(resource_type="AWS::DynamoDB::Table", **common) is False
+
+
+# ------------------------------------------ review 4: empty scope semantics
+
+
+class TestEmptyScopeMeaning:
+    """PR #8 review, third round, finding 3: ``SelectorScope(groups=())``
+    is a positive claim — "selectors inspected, nothing filtered" — and
+    must stay distinct from a source that records *nothing* of the
+    category: a trail with no data-event selector selected is
+    ``not_configured``, never an empty scope (Task 8.4 must keep the
+    two apart, and the model already fails closed if it doesn't)."""
+
+    def test_not_configured_never_certifies_even_with_a_scope_attached(self):
+        # even if a Task 8.4 translator wrongly attaches an (empty) scope
+        # to a not-configured source, the status gate still answers first
+        coverage = EventCoverage(
+            status=CoverageStatus.NOT_CONFIGURED,
+            selector_scope=SelectorScope(),
+        )
+        assert coverage.is_complete_for() is False
+        assert (
+            coverage.is_complete_for(
+                resource_type="AWS::S3::Object",
+                region="eu-west-1",
+                arn="arn:aws:s3:::bucket/k",
+                event_name="GetObject",
+                event_category="Data",
+            )
+            is False
+        )
+
+    def test_not_configured_cannot_claim_a_complete_window(self):
+        with pytest.raises(ValueError, match="complete' or 'partial'"):
+            EventCoverage(status=CoverageStatus.NOT_CONFIGURED, window_complete=True)
+
+    def test_no_data_event_selectors_is_carried_by_the_status_not_a_scope(self):
+        """The distinction the docstring pins: an empty scope certifies
+        everything *for a verified source* and must only ever be built
+        from inspected, unrestricted selectors; the nothing-selected state
+        itself carries no scope at all — ``not_configured`` status is the
+        information."""
+        assert SelectorScope().is_unrestricted() is True
+        assert SelectorScope().certifies({FIELD_RESOURCES_TYPE: "AWS::S3::Object"}) is True
+        assert EventCoverage(status=CoverageStatus.NOT_CONFIGURED).selector_scope is None
 
 
 # --------------------------------------------------------------- consistency
