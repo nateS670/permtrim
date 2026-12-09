@@ -273,7 +273,7 @@ FIELD_EVENT_ID = "eventID"
 
 
 def _coerce_bool(value: str) -> bool | None:
-    """Case-insensitive ``"true""/""false"" coercion (else ``None``)."""
+    """Case-insensitive ``"true"``/``"false"`` coercion (else ``None``)."""
     if value.lower() == "true":
         return True
     if value.lower() == "false":
