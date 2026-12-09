@@ -29,12 +29,14 @@ Design notes
   ``EventCoverage.is_complete_for``. Selector conditions use CloudTrail's
   generic ``field``/``operator``/``value`` shape so the whole
   advanced-selector vocabulary (ARN prefixes, eventSource/eventName,
-  eventType, readOnly, ``userIdentity.arn``, …) is representable; each
-  selector's conditions AND together while selectors OR, and a dimension
-  the selector narrows but the caller cannot supply answers "not complete"
-  (fail-closed) — record existence for a covered type+region proves
-  nothing about a resource, action or identity the selectors may have
-  filtered out.
+  ``resources.type``, eventType, readOnly, ``userIdentity.arn``, …) is
+  representable; selectors OR while conditions inside one selector AND —
+  several values for the *same* field combine CloudTrail-style (SELECT
+  operators OR among themselves, DESELECT operators AND, and the two
+  sets AND together) — and a dimension the selector narrows but the
+  caller cannot supply answers "not complete" (fail-closed) — record
+  existence for a covered type+region proves nothing about a resource,
+  action or identity the selectors may have filtered out.
 * All Task 8 fields are optional and serialize **only when set**: objects
   built before Task 8 (and snapshots without a ``coverage`` block) keep
   producing exactly the same JSON as before.
@@ -42,7 +44,7 @@ Design notes
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
@@ -68,6 +70,7 @@ __all__ = [
     "FIELD_EVENT_NAME",
     "FIELD_EVENT_TYPE",
     "FIELD_RESOURCES_ARN",
+    "FIELD_RESOURCES_TYPE",
     "FIELD_READ_ONLY",
     "FIELD_USER_IDENTITY_ARN",
     "FIELD_SESSION_CREDENTIAL_FROM_CONSOLE",
@@ -261,6 +264,7 @@ FIELD_EVENT_SOURCE = "eventSource"
 FIELD_EVENT_NAME = "eventName"
 FIELD_EVENT_TYPE = "eventType"
 FIELD_RESOURCES_ARN = "resources.ARN"
+FIELD_RESOURCES_TYPE = "resources.type"
 FIELD_READ_ONLY = "readOnly"
 FIELD_USER_IDENTITY_ARN = "userIdentity.arn"
 FIELD_SESSION_CREDENTIAL_FROM_CONSOLE = "sessionCredentialFromConsole"
@@ -315,6 +319,26 @@ class SelectorCondition:
         return cls(field=str(doc["field"]), operator=doc["operator"], value=doc["value"])
 
 
+# CloudTrail's rule for several values of the same field (AWS docs):
+# SELECT operators (Equals/StartsWith/EndsWith) OR among themselves,
+# DESELECT operators (NotEquals/NotStartsWith/NotEndsWith) AND among
+# themselves, and the SELECT and DESELECT sets AND together.
+_SELECT_OPERATORS = frozenset(
+    {
+        SelectorOperator.EQUALS,
+        SelectorOperator.STARTS_WITH,
+        SelectorOperator.ENDS_WITH,
+    }
+)
+_DESELECT_OPERATORS = frozenset(
+    {
+        SelectorOperator.NOT_EQUALS,
+        SelectorOperator.NOT_STARTS_WITH,
+        SelectorOperator.NOT_ENDS_WITH,
+    }
+)
+
+
 def _condition_holds(condition: SelectorCondition, query: Mapping[str, Any]) -> bool:
     """Whether ``query`` *proves* that one condition lets the usage through.
 
@@ -354,15 +378,44 @@ def _condition_holds(condition: SelectorCondition, query: Mapping[str, Any]) -> 
     return False
 
 
+def _field_certifies(conditions: Iterable[SelectorCondition], query: Mapping[str, Any]) -> bool:
+    """Whether one field's conditions provably let the usage through.
+
+    Follows CloudTrail's rule for several values of the same field (AWS
+    docs): SELECT operators (``Equals``/``StartsWith``/``EndsWith``) OR
+    among themselves, DESELECT operators (``NotEquals``/
+    ``NotStartsWith``/``NotEndsWith``) AND among themselves, and the
+    SELECT and DESELECT sets AND together. Fails closed both ways: a
+    value the query does not supply satisfies no condition, and neither
+    does an operator that is not understood.
+    """
+    selects: list[SelectorCondition] = []
+    deselects: list[SelectorCondition] = []
+    for condition in conditions:
+        if not isinstance(condition.operator, SelectorOperator):
+            return False  # unknown operator — cannot be evaluated
+        if condition.operator in _SELECT_OPERATORS:
+            selects.append(condition)
+        elif condition.operator in _DESELECT_OPERATORS:
+            deselects.append(condition)
+        else:
+            return False  # future operator vocabulary — fail closed
+    selects_hold = not selects or any(_condition_holds(select, query) for select in selects)
+    deselects_hold = all(_condition_holds(deselect, query) for deselect in deselects)
+    return selects_hold and deselects_hold
+
+
 @dataclass(frozen=True)
 class SelectorGroup:
-    """One selector's terms — AND semantics inside the group.
+    """One selector's terms, combined the way CloudTrail combines them.
 
-    CloudTrail records an event when it matches ANY of a trail's event
-    selectors, and *all* conditions inside one selector must hold.
-    Flattening several selectors into shared lists would silently certify
-    cross-combinations (one selector's bucket + the other selector's
-    action), so each selector stays its own group.
+    Different fields AND inside one selector, while several values for
+    the *same* field follow CloudTrail's multi-value rule (SELECT
+    operators OR, DESELECT operators AND, the two sets AND — see
+    :func:`_field_certifies`). Flattening several selectors into shared
+    lists would silently certify cross-combinations (one selector's
+    bucket + the other selector's action), so each selector stays its
+    own group.
     """
 
     conditions: tuple[SelectorCondition, ...] = ()
@@ -371,8 +424,11 @@ class SelectorGroup:
         object.__setattr__(self, "conditions", tuple(self.conditions))
 
     def certifies(self, query: Mapping[str, Any]) -> bool:
-        """Whether the query proves *every* condition lets the usage through."""
-        return all(_condition_holds(condition, query) for condition in self.conditions)
+        """Whether the query proves every field's conditions let the usage through."""
+        by_field: dict[str, list[SelectorCondition]] = {}
+        for condition in self.conditions:
+            by_field.setdefault(condition.field, []).append(condition)
+        return all(_field_certifies(field_conditions, query) for field_conditions in by_field.values())
 
     def to_dict(self) -> dict[str, Any]:
         return {"conditions": [condition.to_dict() for condition in self.conditions]}
@@ -389,10 +445,17 @@ class SelectorScope:
     """What a source's event selectors verifiably let through.
 
     ``groups`` mirrors CloudTrail's selector list: an event is recorded
-    when it matches any group (OR). No group carrying a condition means
-    the selectors were inspected and nothing was filtered;
-    ``EventCoverage.selector_scope is None`` means they were never
-    inspected, which fails closed.
+    when it matches any group (OR). No group carrying a condition is a
+    *positive* claim — "the selectors were inspected and nothing was
+    filtered" — and is only correct for a source that verifiably records
+    every event of its category. It must never represent a source that
+    records *nothing* of the category: a trail on which no data-event
+    selector is configured records no data events at all, and that state
+    belongs in the coverage status (``not_configured``), not in an empty
+    scope — the Task 8.4 translator must keep the distinction, or
+    "never selected" would masquerade as "verifiably recorded
+    everything". ``EventCoverage.selector_scope is None`` means they were
+    never inspected, which fails closed.
     """
 
     groups: tuple[SelectorGroup, ...] = ()
@@ -434,8 +497,8 @@ class EventCoverage:
 
     ``selector_scope`` records what the source's event selectors
     verifiably let through (CloudTrail advanced selectors: one group per
-    selector, conditions AND within a group, groups OR); ``None`` (the
-    default) means the scope was never inspected, and ``is_complete_for``
+    selector, CloudTrail's per-field combination inside a group, groups
+    OR); ``None`` (the default) means the scope was never inspected, and ``is_complete_for``
     then refuses to answer "complete", because record existence for the
     right type in the right region does not prove the *specific*
     resource, action or identity was captured. An explicitly
@@ -491,10 +554,14 @@ class EventCoverage:
         this call does not supply answers ``False`` — a trail recording
         only one bucket must not verify another, and a trail filtering by
         ``userIdentity.arn`` must not verify a principal it never named.
-        Dimensions no selector narrows are unconstrained and need not be
-        supplied; conditions on fields outside these parameters
-        (``eventType``, ``userAgent``, ``errorMessage``, …) can never be
-        certified, so such trails always answer ``False`` — by design.
+        ``resource_type`` reaches the selector query as CloudTrail's
+        ``resources.type`` field, so data-event selectors narrowing it
+        (as AWS requires, alongside ``eventCategory``) can be certified
+        when the type is supplied. Dimensions no selector narrows are
+        unconstrained and need not be supplied; conditions on fields
+        outside these parameters (``eventType``, ``userAgent``,
+        ``errorMessage``, …) can never be certified, so such trails
+        always answer ``False`` — by design.
         """
         if self.status not in (CoverageStatus.COMPLETE, CoverageStatus.PARTIAL):
             return False
@@ -520,6 +587,7 @@ class EventCoverage:
             return False
         query: dict[str, Any] = {
             FIELD_RESOURCES_ARN: arn,
+            FIELD_RESOURCES_TYPE: resource_type,
             FIELD_EVENT_SOURCE: event_source,
             FIELD_EVENT_NAME: event_name,
             FIELD_READ_ONLY: read_only,
