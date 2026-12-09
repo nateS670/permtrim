@@ -8,9 +8,12 @@ modules.
 """
 
 from .activity import (
+    ActivityCoverage,
     ActivityEvent,
     ActivityLog,
     ActivityWindow,
+    CoverageStatus,
+    EventCoverage,
     PrincipalKind,
     PrincipalRef,
     UsageSummary,
@@ -27,9 +30,12 @@ from .iam import (
 )
 
 __all__ = [
+    "ActivityCoverage",
     "ActivityEvent",
     "ActivityLog",
     "ActivityWindow",
+    "CoverageStatus",
+    "EventCoverage",
     "PrincipalKind",
     "PrincipalRef",
     "UsageSummary",

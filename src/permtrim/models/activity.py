@@ -13,6 +13,19 @@ Design notes
 * ``is_error`` events (e.g. ``AccessDenied``) are counted separately: a denied
   call proves the permission does *not* work today, which matters when the
   LLM proposes tightened policies.
+* Task 8 adds **ingestion provenance and coverage** without changing the
+  existing contracts: every event may carry ``event_category`` (CloudTrail's
+  ``Management``/``Data`` split), the ``resources`` it touched, and the
+  ``ingestion_source`` that produced it (``cloudtrail:lookup_events`` today;
+  ``cloudtrail:s3-athena`` once data events are read from S3 via Athena).
+  ``ActivityLog.coverage`` records what the collected window *verifiably*
+  covers per event category, because "no usage record" only means "unused"
+  when the relevant event category, resource types and time window are
+  verifiably covered — otherwise it may simply mean the source was never
+  enabled (fail-closed; the analyzer consumes this in Task 8.5).
+* All Task 8 fields are optional and serialize **only when set**: objects
+  built before Task 8 (and snapshots without a ``coverage`` block) keep
+  producing exactly the same JSON as before.
 """
 
 from __future__ import annotations
@@ -28,6 +41,9 @@ __all__ = [
     "ActivityWindow",
     "ActivityEvent",
     "UsageSummary",
+    "CoverageStatus",
+    "EventCoverage",
+    "ActivityCoverage",
     "ActivityLog",
     "summarize_usage",
 ]
@@ -72,27 +88,51 @@ class PrincipalRef:
 
 @dataclass
 class ActivityWindow:
-    """Time window covered by the dynamic analysis."""
+    """Time window covered by the dynamic analysis.
+
+    ``source`` stays the legacy single-source label (and the default);
+    ``ingestion_sources`` lists every pipeline that contributed events to
+    this window, e.g. ``["cloudtrail:lookup_events", "cloudtrail:s3-athena"]``
+    once Task 8.2+ merges lookup_events with S3/Athena data events. It is
+    serialized only when non-empty, so pre-Task-8 output is unchanged.
+    """
 
     start: datetime
     end: datetime
     lookback_days: int
     source: str = "cloudtrail:lookup_events"
     truncated: bool = False
+    ingestion_sources: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        doc: dict[str, Any] = {
             "start": self.start.isoformat(),
             "end": self.end.isoformat(),
             "lookback_days": self.lookback_days,
             "source": self.source,
             "truncated": self.truncated,
         }
+        if self.ingestion_sources:
+            doc["ingestion_sources"] = list(self.ingestion_sources)
+        return doc
 
 
 @dataclass
 class ActivityEvent:
-    """One observed API call, normalized across providers."""
+    """One observed API call, normalized across providers.
+
+    Task 8 provenance fields (all optional, default "absent"):
+
+    * ``event_category`` — CloudTrail's own split, ``"Management"`` or
+      ``"Data"`` (kept as a free string so AWS can add categories without a
+      model change).
+    * ``resources`` — the resource ARNs the call touched, normalized to
+      ``{"type": ..., "arn": ...}`` entries (e.g.
+      ``{"type": "AWS::S3::Object", "arn": "arn:aws:s3:::bucket/key"}``).
+    * ``ingestion_source`` — which pipeline produced the event:
+      ``cloudtrail:lookup_events`` (management events via the API) or
+      ``cloudtrail:s3-athena`` (data events read from S3 via Athena).
+    """
 
     event_id: str | None
     time: datetime
@@ -104,9 +144,12 @@ class ActivityEvent:
     is_error: bool
     error_code: str | None
     read_only: bool | None = None
+    event_category: str | None = None
+    resources: list[dict[str, str]] = field(default_factory=list)
+    ingestion_source: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        doc: dict[str, Any] = {
             "event_id": self.event_id,
             "time": self.time.isoformat(),
             "principal": self.principal.to_dict(),
@@ -118,6 +161,13 @@ class ActivityEvent:
             "error_code": self.error_code,
             "read_only": self.read_only,
         }
+        if self.event_category is not None:
+            doc["event_category"] = self.event_category
+        if self.resources:
+            doc["resources"] = [dict(resource) for resource in self.resources]
+        if self.ingestion_source is not None:
+            doc["ingestion_source"] = self.ingestion_source
+        return doc
 
 
 @dataclass
@@ -142,13 +192,82 @@ class UsageSummary:
         }
 
 
+class CoverageStatus(str, Enum):
+    """How much of the requested scope an activity source verifiably covers.
+
+    * ``complete`` — the requested scope was collected and verified.
+    * ``partial`` — only some resources / regions / time ranges are covered.
+    * ``unknown`` — there is no information to verify coverage (default:
+      never claim completeness without evidence).
+    * ``unavailable`` — the data source could not be reached.
+    * ``not_configured`` — the source is not enabled at all (e.g. CloudTrail
+      data events were never selected on any trail).
+    """
+
+    COMPLETE = "complete"
+    PARTIAL = "partial"
+    UNKNOWN = "unknown"
+    UNAVAILABLE = "unavailable"
+    NOT_CONFIGURED = "not_configured"
+
+
+@dataclass
+class EventCoverage:
+    """Coverage of one CloudTrail event category (``Management`` or ``Data``).
+
+    Defaults are deliberately fail-closed: ``unknown`` status, no verified
+    resource types or regions, and ``window_complete=False`` — an absent
+    verification must never be read as a completeness guarantee, or an
+    invisible data source would turn unused-looking grants into removable
+    ones.
+    """
+
+    status: CoverageStatus = CoverageStatus.UNKNOWN
+    resource_types: list[str] = field(default_factory=list)
+    regions: list[str] = field(default_factory=list)
+    window_complete: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "status": self.status.value,
+            "resource_types": list(self.resource_types),
+            "regions": list(self.regions),
+            "window_complete": self.window_complete,
+        }
+
+
+@dataclass
+class ActivityCoverage:
+    """What the collected activity window verifiably covers, per event category.
+
+    ``management_events`` describes the ``lookup_events`` side (the AWS API
+    covers management events only); ``data_events`` describes the S3/Athena
+    side (Task 8.2+), which stays ``not_configured``/``unknown`` until the
+    user's own trail actually delivers data events.
+    """
+
+    management_events: EventCoverage = field(default_factory=EventCoverage)
+    data_events: EventCoverage = field(default_factory=EventCoverage)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "management_events": self.management_events.to_dict(),
+            "data_events": self.data_events.to_dict(),
+        }
+
+
 @dataclass
 class ActivityLog:
-    """Result of the dynamic collection stage."""
+    """Result of the dynamic collection stage.
+
+    ``coverage`` is optional: ``None`` (the pre-Task-8 shape) serializes to
+    no ``coverage`` key at all, keeping old snapshots byte-identical.
+    """
 
     window: ActivityWindow
     events: list[ActivityEvent]
     usage: dict[tuple[str, str], UsageSummary] = field(default_factory=dict)
+    coverage: ActivityCoverage | None = None
 
     def to_dict(self, *, include_events: bool = True) -> dict[str, Any]:
         doc: dict[str, Any] = {
@@ -157,6 +276,8 @@ class ActivityLog:
                 f"{kind}:{name}": summary.to_dict() for (kind, name), summary in sorted(self.usage.items())
             },
         }
+        if self.coverage is not None:
+            doc["coverage"] = self.coverage.to_dict()
         if include_events:
             doc["events"] = [event.to_dict() for event in self.events]
         else:
