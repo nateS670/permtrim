@@ -16,6 +16,8 @@ from .activity import (
     EventCoverage,
     PrincipalKind,
     PrincipalRef,
+    ReadWriteType,
+    SelectorScope,
     UsageSummary,
     summarize_usage,
 )
@@ -38,6 +40,8 @@ __all__ = [
     "EventCoverage",
     "PrincipalKind",
     "PrincipalRef",
+    "ReadWriteType",
+    "SelectorScope",
     "UsageSummary",
     "summarize_usage",
     "IAMGroup",
