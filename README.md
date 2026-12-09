@@ -1,4 +1,3 @@
-
 # permtrim
 
 **LLM-Powered Multi-Cloud IAM Least-Privilege Detector & Automatic Tightener**
@@ -195,7 +194,7 @@ code with a local LLM (Ollama / Llama-3):
  │  AWS IAM   │──policy snapshot─▶│              │───────────────▶│  Analyzer   │─┐
  │ (boto3)    │                   │  collectors  │                │ (Task 2 ✅) │ │ excess
  └────────────┘                   │ (Task 1 ✅) │                └─────────────┘ │ perms
- ┌────────────┐  CloudTrail       │              │                ┌─────────────┐ ▼
+ ┌────────────┐  CloudTrail        │              │                ┌─────────────┐ ▼
  │ CloudTrail │──activity logs───▶│              │                │  Graph DB   │ findings
  │ lookup     │                   └──────────────┘                │  (Task 3)   │
  └────────────┘                          ▲                       └─────────────┘
@@ -251,9 +250,22 @@ code with a local LLM (Ollama / Llama-3):
    (`insufficient_data`) — removing permissions based on incomplete usage
    data is how tightening breaks production.
 
-3. **The simulator hook is ready.** Once a boto3 `iam:SimulatePrincipalPolicy`
-   wrapper is attached via `Guardrail(simulator=...)`, AWS's own evaluation
-   gets the final say too (skipped in offline mode).
+3. **Optional live check — `permtrim tighten <snapshot> --simulate`.** After
+   the static checks, every draft is evaluated by the AWS IAM Policy
+   Simulator (`iam:SimulateCustomPolicy`; read-only, needs AWS credentials
+   and that permission on the calling identity). Each used action is
+   simulated on its own original resource scopes, and the draft is accepted
+   only if AWS allows the action on **every** probed resource — anything the
+   response does not clearly allow counts as a denial. A denied action sends
+   the draft back to the proposer; if the deterministic fallback is denied
+   too, the principal ends in `manual_review` (`review_reason:
+   "simulation_denied"`) and no policy is generated. This is an
+   **additional** check, not a guarantee: AWS documents that simulation
+   results can differ from the live environment, and permtrim supplies no
+   context keys, permission boundaries, resource policies or SCPs. If AWS
+   cannot be reached, the run continues on the static checks and the outcome
+   is marked `simulation: "unavailable"`. AWS only — the flag is ignored for
+   Azure snapshots.
 
 ## Installation
 
@@ -262,7 +274,7 @@ git clone https://github.com/nateS670/permtrim.git
 cd permtrim
 python3 -m venv .venv && source .venv/bin/activate
 pip install -e ".[graph,azure,dev]"
-pytest          # 194 tests — NO AWS ACCOUNT / LLM REQUIRED
+pytest          # 287 tests (the 4 Neo4j ones skip without a DB) — NO AWS ACCOUNT / LLM REQUIRED
 ```
 
 AWS authentication uses the standard boto3 chain. The **read-only** IAM
@@ -275,6 +287,10 @@ iam:GetPolicy
 iam:GetPolicyVersion
 cloudtrail:LookupEvents
 ```
+
+Only when tightening with `--simulate`, the identity that runs permtrim also
+needs `iam:SimulateCustomPolicy` (`Read` access level — it evaluates a draft
+policy and changes nothing).
 
 ## Usage
 
@@ -294,6 +310,8 @@ permtrim tighten data/aws_snapshot_*.json --proposer auto
 #    statuses: verified / needs_review / idle / insufficient_data
 #    (a truncated activity window blocks tightening by default;
 #     --allow-truncated-window is the explicit override)
+#    add --simulate to also ask the AWS IAM Policy Simulator (needs credentials;
+#    outcomes then carry simulation: passed / denied / unavailable)
 
 # 4) Visualize: load the permission graph into Neo4j / render a PNG
 permtrim graph data/aws_snapshot_*.json --mode all --neo4j-password permtrim-demo
@@ -308,8 +326,11 @@ Python API:
 ```python
 from permtrim.collectors import AWSCollector, AWSCollectorConfig, write_json_document
 from permtrim.analyzer import Analyzer
-from permtrim.llm import Tightener, TightenerConfig, OllamaProposer, policy_to_hcl
 from permtrim.analyzer import load_default_registry
+from permtrim.llm import (
+    Guardrail, IAMPolicySimulatorClient, OllamaProposer, PolicySimulator,
+    Tightener, TightenerConfig, policy_to_hcl,
+)
 
 collector = AWSCollector(AWSCollectorConfig(region="eu-west-1", profile="prod"))
 document = collector.collect(lookback_days=30)  # unified static + dynamic document
@@ -322,6 +343,13 @@ tightener = Tightener(OllamaProposer(), registry, TightenerConfig(max_attempts=3
 result = tightener.tighten(report)  # propose → guardrail → retry
 for outcome in result.validated:  # verified + needs_review
     print(policy_to_hcl(outcome.principal, outcome.policy))
+
+# Optional extra check: the live AWS IAM Policy Simulator (same as --simulate).
+# An infrastructure failure does not raise here; each outcome's `simulation`
+# field says "passed", "denied" or "unavailable" instead.
+simulator = PolicySimulator(IAMPolicySimulatorClient())  # ambient credentials
+guardrail = Guardrail(registry, simulator=simulator)
+tightener = Tightener(OllamaProposer(), registry, TightenerConfig(max_attempts=3), guardrail=guardrail)
 ```
 
 ## Unified snapshot schema (v1.0)
@@ -372,7 +400,7 @@ session policies, or resource-based policies either).
 | Event history is **regional** | AWS API limit | Sample per region; merge |
 | `lookup_events` returns **management events only** — data-plane calls (e.g. `s3:GetObject` on objects, `sns:Publish`, `appconfig:GetLatestConfiguration`) are **never visible to permtrim**, even when a trail records data events (those go to S3 / CloudTrail Lake, a different pipeline) | AWS API design (LookupEvents does not search data events) | CloudTrail Lake / S3→Athena ingestion (backlog); until then unused-looking data-plane grants are reported as **unknown usage**, excluded from `unused_actions`, and the tightener **stops** for principals holding them (`--allow-unknown-data-plane-usage` overrides). Classification is per **ACTION**, not per service (transcribed from the CloudTrail data-event docs into `engine.py`: the complete resource-type table — 276 rows / 170 services — mapped to IAM prefixes, plus a full per-action CloudTrail split for the new-generation services `bedrock-mantle` / `nova-act` / `health-agent`: documented data events, documented management events, IAM-only actions left unclassified), and **fail-closed**: documented data events (S3 object ops, `sns:Publish`, Lambda `Invoke`, DynamoDB item ops, SQS messaging, EBS direct APIs, AppConfig retrieval, SWF workflow activity, the RDS/Redshift Data APIs, Greengrass V2 core-device calls, Bedrock Mantle project inference calls, Nova Act workflow calls, Amazon Connect Health data-plane calls, ...) get the unknown-usage protection, documented management events (`s3:CreateBucket`, `sns:Subscribe`, ... ) are analyzed normally, and anything the classifier cannot **positively verify** — an action of a mixed service in **neither** table, a service in neither verification set (a brand-new AWS service, a typo'd prefix, a catalog service the tables do not cover) — defaults to the safe side: unknown usage, **explicitly listed** in `unclassified_actions` so a reviewer can tell "invisible by documentation" from "the table did not know this action". `management` — the removable side — is never inferred from IAM-catalog presence alone: AWS AppConfig sat in the catalog while its data events (since 2024-01) were invisible to `lookup_events`, so a service is only management-verified when its IAM prefix appears in **no** row of the complete data-event resource-type table. Residual limitation: actions of the ~82 data-event services without a transcribed per-action split (Glue, SageMaker, Timestream, ...) stay `unclassified` until their tables are added — manual-review noise, never a silently-removable grant |
 | Azure Activity Log records **control-plane** operations only; data-plane calls (Blob reads/writes, Key Vault `get`, Cosmos DB item ops, ...) live in each resource's diagnostic settings, a pipeline permtrim does not ingest | Azure API design (Activity Log is control-plane) | Resource diagnostic-settings ingestion (backlog); until then Azure data-plane grants are kept in a **separate statement** (the matcher splits `actions` vs `dataActions` and the engine carries `Statement.data_plane` end to end), reported as **unknown usage**, and the tightener **stops** — the deterministic proposer routes the *used* data-plane actions back into `dataActions` from the finding's own classification (not a hardcoded prefix), so a data-plane grant stays on the data plane for every resource provider |
-| The analyzer does **not** evaluate Resource/Condition (action-level audit view); resource scopes of the original grants are preserved where recorded and widening drafts are rejected, but unknown scope ⇒ `needs_review`, never silently `"*"` | Scoping decisions need resource-level usage data | `Resource` carried from original policies; simulator hook for full fidelity. AWS drafts must also carry a non-empty `Resource` element (the guardrail rejects a missing / empty / wrong-typed `Resource` so IAM's `"*"` default cannot widen the blast radius) |
+| The analyzer does **not** evaluate Resource/Condition (action-level audit view); resource scopes of the original grants are preserved where recorded and widening drafts are rejected, but unknown scope ⇒ `needs_review`, never silently `"*"` | Scoping decisions need resource-level usage data | `Resource` carried from original policies; `permtrim tighten --simulate` asks AWS to evaluate each draft on those scopes (an additional check, not a guarantee). AWS drafts must also carry a non-empty `Resource` element (the guardrail rejects a missing / empty / wrong-typed `Resource` so IAM's `"*"` default cannot widen the blast radius) |
 | Permission boundaries / SCPs / session policies / resource-based policies are **not** evaluated | Effective-permission evaluation is out of scope for v1 | Identity-based policies only (documented here); boundary ARNs surfaced in the report |
 | Azure: the action universe is built from the snapshot itself (role definitions + activity log), so `*` expansion is a lower bound, not the full Azure operation set; tightened Azure roles are therefore always `needs_review` | No offline Azure action dataset exists | Future: vendored Azure operations catalog |
 | Works without an LLM too | By design | The deterministic proposer is the reference implementation |

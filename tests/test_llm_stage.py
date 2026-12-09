@@ -230,7 +230,10 @@ class TestGuardrail:
         assert not guardrail.validate(finding, bogus_key).ok
 
     def test_simulator_hook_can_reject(self, registry):
-        def deny_everything(draft, actions):
+        """Hook contract (Task 7): (draft, actions, resource_arns) -> denied actions."""
+
+        def deny_everything(draft, actions, resource_arns):
+            assert resource_arns is None  # "*" provenance -> the API's generic resource
             return list(actions)
 
         finding = make_finding()
@@ -241,6 +244,7 @@ class TestGuardrail:
         verdict = Guardrail(registry, simulator=deny_everything).validate(finding, draft)
         assert not verdict.ok
         assert any("simulator" in reason for reason in verdict.reasons)
+        assert verdict.simulation == "denied"
 
 
 class TestUnusedRemoval:

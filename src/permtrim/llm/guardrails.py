@@ -39,9 +39,12 @@ An LLM draft is accepted only after passing ALL of these checks:
    explicit Deny silently overrides them in real IAM evaluation (it could
    block a used action while the guardrail sees full coverage). Tightened
    replacement policies are Allow-only by design.
-9. **Live simulator (optional)** — when a ``simulator`` callable is wired
-   (boto3 ``iam:SimulatePrincipalPolicy``), AWS itself gets the final word
-   on the used actions. Offline runs (demo, tests, CI) omit it.
+9. **Live simulator (optional)** — when a ``simulator`` hook is wired
+   (``permtrim tighten --simulate``), AWS's own IAM Policy Simulator gets
+   the final word on the used actions, each scope group against probe ARNs
+   of its original resource scopes. A denied action rejects the draft; an
+   unreachable simulator only marks the outcome ``simulation="unavailable"``.
+   Offline runs (demo, tests, CI) omit it.
 
 A rejected draft is retried with feedback describing every problem found;
 after ``max_attempts`` the tightener falls back to the deterministic
@@ -59,13 +62,23 @@ from typing import Any
 from ..analyzer.action_registry import ActionRegistry
 from ..analyzer.findings import PrincipalFinding
 from ..analyzer.matcher import PolicySet, as_pattern_list
+from ..errors import SimulationUnavailableError
+from .simulator import simulation_groups
 
 __all__ = ["GuardrailVerdict", "Guardrail", "SimulatorCallable"]
 
 LOGGER = logging.getLogger(__name__)
 
-SimulatorCallable = Callable[[dict[str, Any], list[str]], list[str]]
-"""Optional live simulator hook: (draft_policy, actions) -> actions AWS would DENY."""
+SimulatorCallable = Callable[[dict[str, Any], list[str], list[str] | None], list[str]]
+"""Optional live simulator hook.
+
+``(draft_policy, actions, resource_arns) -> actions AWS would NOT allow on
+every evaluated resource``. ``actions`` share one set of original resource
+scopes; ``resource_arns`` are the probe ARNs for those scopes, or ``None``
+when the simulator should use its generic ``*`` resource. The hook raises
+:class:`~permtrim.errors.SimulationUnavailableError` when AWS cannot be
+reached.
+"""
 
 _STATEMENT_KEYS = frozenset({"Effect", "Action", "NotAction", "Resource", "NotResource", "Condition", "Sid"})
 _NEW_PERMISSION_SAMPLE = 10
@@ -82,10 +95,23 @@ def _as_resource_set(value: Any) -> set[str]:
 
 @dataclass
 class GuardrailVerdict:
-    """Outcome of validating one draft policy."""
+    """Outcome of validating one draft policy.
+
+    ``simulation`` records what the live AWS IAM Policy Simulator layer did:
+    ``"passed"`` (AWS allowed every used action on every probed resource),
+    ``"denied"`` (AWS denied at least one; ``reasons`` names them and
+    ``denied_actions`` lists them), ``"unavailable"`` (the simulator could not
+    be reached, so the verdict reflects static validation only), or ``None``
+    (no simulator hooked, an Azure draft, or the draft already failed a
+    static check).
+    """
 
     ok: bool
     reasons: list[str] = field(default_factory=list)
+    simulation: str | None = None
+    # Used actions the live simulator denied (lowercase); empty unless
+    # ``simulation == "denied"``.
+    denied_actions: list[str] = field(default_factory=list)
 
     @property
     def feedback(self) -> str:
@@ -118,7 +144,8 @@ class Guardrail:
 
         Returns:
             A :class:`GuardrailVerdict`; ``reasons`` lists every problem found
-            (not just the first) so a single retry can fix them all.
+            (not just the first) so a single retry can fix them all, and
+            ``simulation`` records what the live layer did (when hooked).
         """
         if not isinstance(draft, dict):
             return GuardrailVerdict(False, ["draft is not a JSON object"])
@@ -140,11 +167,48 @@ class Guardrail:
         self._check_unused_removal(finding, statements, allowed, reasons)
         self._check_resource_scope(finding, statements, reasons)
 
-        if self._simulator is not None and not reasons:
-            denied = self._simulator(draft, finding.used_actions)
-            if denied:
-                reasons.append("policy simulator would DENY these used actions: " + ", ".join(sorted(denied)))
-        return GuardrailVerdict(not reasons, reasons)
+        simulator = self._simulator
+        if simulator is None or reasons or draft.get("permissions") is not None:
+            # The live layer never rescues a draft that failed a static
+            # check, and the AWS simulator cannot evaluate Azure role
+            # definitions.
+            return GuardrailVerdict(not reasons, reasons)
+        return self._validate_live(finding, draft, simulator)
+
+    def _validate_live(
+        self,
+        finding: PrincipalFinding,
+        draft: dict[str, Any],
+        simulator: SimulatorCallable,
+    ) -> GuardrailVerdict:
+        """Have AWS evaluate the draft on the actions' original resource scopes.
+
+        Each scope group (see
+        :func:`permtrim.llm.simulator.simulation_groups`) is simulated on
+        its own, so an action is never judged against resources it was not
+        granted on. A denial on any probed resource rejects the draft. If the
+        simulator becomes unavailable after an earlier group was already
+        denied, the draft stays rejected: a denial already seen must not be
+        washed away by a later outage.
+        """
+        groups = simulation_groups(finding.used_actions, finding.used_action_resources)
+        if not groups:
+            return GuardrailVerdict(True, [], None)
+        denied: set[str] = set()
+        unavailable = False
+        try:
+            for actions, resource_arns in groups:
+                denied |= set(simulator(draft, actions, resource_arns))
+        except SimulationUnavailableError as exc:
+            # The live layer is an additional check, not a runtime
+            # dependency: log it, mark the verdict, keep the statically
+            # validated result.
+            LOGGER.warning("live policy simulation skipped: %s", exc)
+            unavailable = True
+        if denied:
+            reasons = ["policy simulator would DENY these used actions: " + ", ".join(sorted(denied))]
+            return GuardrailVerdict(False, reasons, "denied", sorted(denied))
+        return GuardrailVerdict(True, [], "unavailable" if unavailable else "passed")
 
     def _azure_statements(self, draft: dict[str, Any], reasons: list[str]) -> list[dict[str, Any]]:
         """Azure role-definition drafts: ``permissions`` -> statement dicts.
