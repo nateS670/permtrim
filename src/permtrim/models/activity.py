@@ -36,7 +36,12 @@ Design notes
   sets AND together) — and a dimension the selector narrows but the
   caller cannot supply answers "not complete" (fail-closed) — record
   existence for a covered type+region proves nothing about a resource,
-  action or identity the selectors may have filtered out.
+  action or identity the selectors may have filtered out. A selector
+  group must carry at least one condition (AWS requires it, and an
+  empty group OR-ed into a scope would vacuously certify every query),
+  and a *partial* coverage only certifies a usage whose restricted
+  resource-type / region dimensions the call actually supplies — an
+  unanchored usage cannot be located inside the verified subset.
 * All Task 8 fields are optional and serialize **only when set**: objects
   built before Task 8 (and snapshots without a ``coverage`` block) keep
   producing exactly the same JSON as before.
@@ -415,13 +420,23 @@ class SelectorGroup:
     :func:`_field_certifies`). Flattening several selectors into shared
     lists would silently certify cross-combinations (one selector's
     bucket + the other selector's action), so each selector stays its
-    own group.
+    own group. A group with no conditions is rejected: AWS's
+    advanced-selector API requires every FieldSelector to carry at
+    least one Field condition, and an empty group vacuously certifies
+    every query — one OR-ed into a scope next to a restrictive group
+    would neutralize it entirely.
     """
 
     conditions: tuple[SelectorCondition, ...] = ()
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "conditions", tuple(self.conditions))
+        if not self.conditions:
+            raise ValueError(
+                "SelectorGroup requires at least one condition — CloudTrail's "
+                "PutEventSelectors API rejects a FieldSelector with no Field "
+                "conditions, and an empty group would certify every query"
+            )
 
     def certifies(self, query: Mapping[str, Any]) -> bool:
         """Whether the query proves every field's conditions let the usage through."""
@@ -445,17 +460,20 @@ class SelectorScope:
     """What a source's event selectors verifiably let through.
 
     ``groups`` mirrors CloudTrail's selector list: an event is recorded
-    when it matches any group (OR). No group carrying a condition is a
-    *positive* claim — "the selectors were inspected and nothing was
-    filtered" — and is only correct for a source that verifiably records
-    every event of its category. It must never represent a source that
-    records *nothing* of the category: a trail on which no data-event
-    selector is configured records no data events at all, and that state
-    belongs in the coverage status (``not_configured``), not in an empty
-    scope — the Task 8.4 translator must keep the distinction, or
-    "never selected" would masquerade as "verifiably recorded
-    everything". ``EventCoverage.selector_scope is None`` means they were
-    never inspected, which fails closed.
+    when it matches any group (OR), and every group carries at least
+    one condition (:class:`SelectorGroup` rejects an empty one — AWS
+    does too, and an empty group OR-ed into this list would certify
+    every query). A group list that is *empty* is a *positive* claim —
+    "the selectors were inspected and nothing was filtered" — and is
+    only correct for a source that verifiably records every event of
+    its category. It must never represent a source that records
+    *nothing* of the category: a trail on which no data-event
+    selector is configured records no data events at all, and that
+    state belongs in the coverage status (``not_configured``), not in
+    an empty scope — the Task 8.4 translator must keep the
+    distinction, or "never selected" would masquerade as
+    "verifiably recorded everything". ``EventCoverage.selector_scope
+    is None`` means they were never inspected, which fails closed.
     """
 
     groups: tuple[SelectorGroup, ...] = ()
@@ -464,8 +482,13 @@ class SelectorScope:
         object.__setattr__(self, "groups", tuple(self.groups))
 
     def is_unrestricted(self) -> bool:
-        """True when no selector narrows anything (every event is captured)."""
-        return not any(group.conditions for group in self.groups)
+        """True when no selector narrows anything (every event is captured).
+
+        Only a scope with *no groups at all* is unrestricted: every group
+        now carries at least one condition (an empty one is rejected at
+        construction), so a non-empty group list always narrows.
+        """
+        return not self.groups
 
     def certifies(self, query: Mapping[str, Any]) -> bool:
         """Whether the selectors provably captured a usage matching ``query``.
@@ -502,7 +525,10 @@ class EventCoverage:
     then refuses to answer "complete", because record existence for the
     right type in the right region does not prove the *specific*
     resource, action or identity was captured. An explicitly
-    unrestricted scope is recorded evidence that nothing was filtered.
+    unrestricted scope is recorded evidence that nothing was filtered —
+    but even so, a ``partial`` coverage only certifies usages located
+    inside its verified resource types / regions, so a call that does
+    not supply a restricted dimension still answers ``False``.
 
     Contradictory combinations raise ``ValueError`` at construction: status
     ``complete`` requires ``window_complete=True``, and no unverified status
@@ -554,6 +580,11 @@ class EventCoverage:
         this call does not supply answers ``False`` — a trail recording
         only one bucket must not verify another, and a trail filtering by
         ``userIdentity.arn`` must not verify a principal it never named.
+        A ``partial`` coverage is additionally anchored to its verified
+        resource types and regions: when the coverage restricts either
+        dimension, a call that does not supply it answers ``False`` — an
+        unrestricted scope must not certify a usage that cannot be
+        located inside the verified subset (fail-closed).
         ``resource_type`` reaches the selector query as CloudTrail's
         ``resources.type`` field, so data-event selectors narrowing it
         (as AWS requires, alongside ``eventCategory``) can be certified
@@ -573,6 +604,15 @@ class EventCoverage:
             return False
         if region is not None and region not in self.regions:
             return False
+        if self.status is CoverageStatus.PARTIAL:
+            # A partial coverage is verified only for its recorded resource
+            # types and regions: when the call does not supply a restricted
+            # dimension, the usage cannot be located inside the verified
+            # subset, so even an unrestricted scope must not certify it.
+            if self.resource_types and resource_type is None:
+                return False
+            if self.regions and region is None:
+                return False
         dimensions = (
             resource_type,
             region,
