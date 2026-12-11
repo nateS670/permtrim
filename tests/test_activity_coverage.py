@@ -31,6 +31,13 @@ Pins the properties agreed in the Task 8 design and the PR #8 reviews:
    scope stays the positive "inspected, nothing filtered" claim — a
    source with nothing selected is ``not_configured``, never an empty
    scope (Task 8.4 must keep the two apart).
+7. **Fourth-review fixes** — a ``partial`` coverage verified only for
+   specific resource types / regions answers ``False`` unless the call
+   supplies those dimensions (an unanchored usage cannot be located
+   inside the verified subset); a ``SelectorGroup`` with no conditions
+   is rejected at construction *and* deserialization (AWS requires at
+   least one per selector, and an empty group OR-ed into a scope would
+   vacuously certify every query).
 """
 
 from __future__ import annotations
@@ -362,12 +369,6 @@ class TestSelectorScope:
         # an inspected, unrestricted selector certifies anything
         assert scope.certifies({}) is True
         assert scope.certifies({FIELD_RESOURCES_ARN: None}) is True
-
-    def test_empty_group_certifies_everything(self):
-        # a selector with no conditions keeps every event
-        scope = _scope(_group())
-        assert scope.is_unrestricted()
-        assert scope.certifies({}) is True
 
     def test_arn_prefix_condition_narrows_coverage(self):
         scope = _scope(
@@ -966,6 +967,143 @@ class TestEmptyScopeMeaning:
         assert SelectorScope().is_unrestricted() is True
         assert SelectorScope().certifies({FIELD_RESOURCES_TYPE: "AWS::S3::Object"}) is True
         assert EventCoverage(status=CoverageStatus.NOT_CONFIGURED).selector_scope is None
+
+
+# ------------------------------ review 5: partial coverage's own dimensions
+
+
+class TestPartialCoverageRestrictedDimensions:
+    """PR #8 review, fourth round, finding 1: a PARTIAL coverage is
+    verified only for its recorded resource types and regions — a call
+    that does not supply a restricted dimension cannot be located inside
+    the verified subset, so the answer must be False (fail-closed), even
+    when the selector scope itself is unrestricted."""
+
+    def test_the_reviewers_exact_scenario_fails_closed(self):
+        # before the fix, the unrestricted scope certified the ARN while
+        # the verified resource-type/region lists were never consulted
+        coverage = EventCoverage(
+            status=CoverageStatus.PARTIAL,
+            resource_types=["AWS::S3::Object"],
+            regions=["eu-west-1"],
+            window_complete=True,
+            selector_scope=SelectorScope(),
+        )
+        assert coverage.is_complete_for(arn="arn:aws:s3:::bucket/key", event_name="GetObject") is False
+
+    def test_missing_resource_type_fails_closed(self):
+        coverage = EventCoverage(
+            status=CoverageStatus.PARTIAL,
+            resource_types=["AWS::S3::Object"],
+            regions=[],
+            window_complete=True,
+            selector_scope=SelectorScope(),
+        )
+        assert coverage.is_complete_for(arn="arn:aws:s3:::bucket/k", event_name="GetObject") is False
+        assert (
+            coverage.is_complete_for(
+                resource_type="AWS::S3::Object", arn="arn:aws:s3:::bucket/k", event_name="GetObject"
+            )
+            is True
+        )
+
+    def test_missing_region_fails_closed(self):
+        coverage = EventCoverage(
+            status=CoverageStatus.PARTIAL,
+            resource_types=["AWS::S3::Object"],
+            regions=["eu-west-1"],
+            window_complete=True,
+            selector_scope=SelectorScope(),
+        )
+        # the type is supplied and verified, but the region — restricted by
+        # the coverage — is not: nothing locates the usage in eu-west-1
+        assert coverage.is_complete_for(resource_type="AWS::S3::Object", arn="arn:aws:s3:::b/k") is False
+        assert (
+            coverage.is_complete_for(
+                resource_type="AWS::S3::Object", region="eu-west-1", arn="arn:aws:s3:::b/k"
+            )
+            is True
+        )
+
+    def test_supplying_both_restricted_dimensions_answers_true(self):
+        coverage = EventCoverage(
+            status=CoverageStatus.PARTIAL,
+            resource_types=["AWS::S3::Object"],
+            regions=["eu-west-1"],
+            window_complete=True,
+            selector_scope=SelectorScope(),
+        )
+        assert (
+            coverage.is_complete_for(
+                resource_type="AWS::S3::Object",
+                region="eu-west-1",
+                arn="arn:aws:s3:::bucket/key",
+                event_name="GetObject",
+            )
+            is True
+        )
+
+    def test_complete_coverage_stays_complete_without_dimensions(self):
+        """The deliberate contrast: COMPLETE means the whole requested
+        scope was collected and verified, so an unanchored usage still
+        answers True; only PARTIAL is anchored to its verified subset."""
+        coverage = EventCoverage(
+            status=CoverageStatus.COMPLETE,
+            resource_types=["AWS::S3::Object"],
+            regions=["eu-west-1"],
+            window_complete=True,
+            selector_scope=SelectorScope(),
+        )
+        assert coverage.is_complete_for() is True
+
+
+# ------------------------------------ review 5: empty selector groups
+
+
+class TestEmptyGroupRejection:
+    """PR #8 review, fourth round, finding 2: an empty ``SelectorGroup``
+    is invalid — AWS's advanced-selector API requires every FieldSelector
+    to carry at least one Field condition, and an empty group OR-ed into
+    a scope (whose groups are OR-ed) would certify every query,
+    neutralizing the restrictive groups next to it."""
+
+    def test_empty_group_is_rejected_at_construction(self):
+        with pytest.raises(ValueError, match="at least one condition"):
+            SelectorGroup(conditions=())
+        with pytest.raises(ValueError, match="at least one condition"):
+            SelectorGroup()
+
+    def test_empty_group_is_rejected_at_deserialization(self):
+        with pytest.raises(ValueError, match="at least one condition"):
+            SelectorGroup.from_dict({"conditions": []})
+        with pytest.raises(ValueError, match="at least one condition"):
+            SelectorGroup.from_dict({})
+        with pytest.raises(ValueError, match="at least one condition"):
+            SelectorScope.from_dict({"groups": [{"conditions": []}]})
+
+    def test_an_empty_group_cannot_neutralize_restricted_groups(self):
+        # the review's scope — an empty group OR-ed next to an eventName
+        # selector used to certify PutObject too; it can no longer be
+        # built at all
+        with pytest.raises(ValueError):
+            SelectorScope(
+                groups=(
+                    SelectorGroup(conditions=()),
+                    SelectorGroup(
+                        conditions=(
+                            SelectorCondition(FIELD_EVENT_NAME, SelectorOperator.EQUALS, "GetObject"),
+                        )
+                    ),
+                )
+            )
+
+    def test_only_a_scope_with_no_groups_at_all_is_unrestricted(self):
+        # the positive claim survives where it belongs: on the scope
+        scope = SelectorScope()
+        assert scope.is_unrestricted() is True
+        assert scope.to_dict() == {"groups": []}
+        restricted = _scope(_group(SelectorCondition(FIELD_EVENT_NAME, SelectorOperator.EQUALS, "GetObject")))
+        assert restricted.is_unrestricted() is False
 
 
 # --------------------------------------------------------------- consistency
