@@ -46,6 +46,7 @@ from __future__ import annotations
 import json
 import logging
 import urllib.parse
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, ClassVar
@@ -180,6 +181,60 @@ def _session_name_from_identity(user_identity: dict[str, Any]) -> str | None:
         if tail:
             return tail
     return None
+
+
+def _resolve_cloudtrail_principal(parsed: Mapping[str, Any], fallback: str | None) -> PrincipalRef:
+    """Derive a durable :class:`PrincipalRef` from a CloudTrail ``userIdentity``.
+
+    Assumed-role sessions are attributed to the *role* (the analyzable
+    entity); the ephemeral session name is kept in ``PrincipalRef.session``.
+    ``fallback`` is a flat caller-supplied user name (the ``Username``
+    column of ``lookup_events``), used when the embedded identity block
+    is missing. Shared by the ``lookup_events`` parser in this module and
+    the Athena record parser
+    (:mod:`permtrim.collectors.cloudtrail_athena_parser`) — imported
+    there, not duplicated.
+    """
+    identity = parsed.get("userIdentity")
+    if not isinstance(identity, dict):
+        identity = {}
+    identity_type = identity.get("type")
+    account_id = identity.get("accountId") if isinstance(identity.get("accountId"), str) else None
+
+    if identity_type == "IAMUser":
+        name = (
+            identity.get("userName") or _resource_name_from_arn(identity.get("arn")) or fallback or "unknown"
+        )
+        return PrincipalRef(PrincipalKind.USER, name, identity.get("arn"), None, account_id)
+
+    if identity_type == "AssumedRole":
+        issuer = (identity.get("sessionContext") or {}).get("sessionIssuer") or {}
+        role_arn = issuer.get("arn") or identity.get("arn")
+        name = issuer.get("userName") or _resource_name_from_arn(role_arn) or fallback or "unknown"
+        session = _session_name_from_identity(identity)
+        return PrincipalRef(PrincipalKind.ROLE, name, role_arn, session, account_id)
+
+    if identity_type == "Root":
+        root_arn = identity.get("arn") or f"arn:aws:iam::{account_id}:root"
+        return PrincipalRef(PrincipalKind.ROOT, "root", root_arn, None, account_id)
+
+    if identity_type in {"FederatedUser", "SAMLUser", "OIDCUser"}:
+        name = fallback or identity.get("userName") or "unknown"
+        return PrincipalRef(
+            PrincipalKind.FEDERATED,
+            name,
+            identity.get("arn"),
+            _session_name_from_identity(identity),
+            account_id,
+        )
+
+    name = (
+        fallback
+        or identity.get("userName")
+        or _resource_name_from_arn(identity.get("arn"))
+        or (identity.get("principalId") or "unknown")
+    )
+    return PrincipalRef(PrincipalKind.UNKNOWN, name, identity.get("arn"), None, account_id)
 
 
 def _coerce_bool(value: Any) -> bool | None:
@@ -782,53 +837,5 @@ class AWSCollector(BaseCollector):
         )
 
     def _resolve_principal(self, parsed: dict[str, Any], fallback: str | None) -> PrincipalRef:
-        """Derive a durable :class:`PrincipalRef` from a CloudTrail ``userIdentity``.
-
-        Assumed-role sessions are attributed to the *role* (the analyzable
-        entity); the ephemeral session name is kept in ``PrincipalRef.session``.
-        ``fallback`` is the flat ``Username`` column of lookup_events, used
-        when the embedded identity block is missing.
-        """
-        identity = parsed.get("userIdentity")
-        if not isinstance(identity, dict):
-            identity = {}
-        identity_type = identity.get("type")
-        account_id = identity.get("accountId") if isinstance(identity.get("accountId"), str) else None
-
-        if identity_type == "IAMUser":
-            name = (
-                identity.get("userName")
-                or _resource_name_from_arn(identity.get("arn"))
-                or fallback
-                or "unknown"
-            )
-            return PrincipalRef(PrincipalKind.USER, name, identity.get("arn"), None, account_id)
-
-        if identity_type == "AssumedRole":
-            issuer = (identity.get("sessionContext") or {}).get("sessionIssuer") or {}
-            role_arn = issuer.get("arn") or identity.get("arn")
-            name = issuer.get("userName") or _resource_name_from_arn(role_arn) or fallback or "unknown"
-            session = _session_name_from_identity(identity)
-            return PrincipalRef(PrincipalKind.ROLE, name, role_arn, session, account_id)
-
-        if identity_type == "Root":
-            root_arn = identity.get("arn") or f"arn:aws:iam::{account_id}:root"
-            return PrincipalRef(PrincipalKind.ROOT, "root", root_arn, None, account_id)
-
-        if identity_type in {"FederatedUser", "SAMLUser", "OIDCUser"}:
-            name = fallback or identity.get("userName") or "unknown"
-            return PrincipalRef(
-                PrincipalKind.FEDERATED,
-                name,
-                identity.get("arn"),
-                _session_name_from_identity(identity),
-                account_id,
-            )
-
-        name = (
-            fallback
-            or identity.get("userName")
-            or _resource_name_from_arn(identity.get("arn"))
-            or (identity.get("principalId") or "unknown")
-        )
-        return PrincipalRef(PrincipalKind.UNKNOWN, name, identity.get("arn"), None, account_id)
+        """Thin delegate to :func:`_resolve_cloudtrail_principal` (shared logic)."""
+        return _resolve_cloudtrail_principal(parsed, fallback)

@@ -15,7 +15,7 @@ the unified snapshot schema.
 | 4 | Terraform generation with LLM + guardrail (Ollama / Llama-3) | ✅ Complete (0.2.0) |
 | 5 | Azure integration (`collectors/azure_collector.py`) | ✅ Complete (1.0.0) |
 | 7 | Live AWS IAM Policy Simulator verification (`llm/simulator.py`) | ✅ Complete (post-1.0.0) |
-| 8 | CloudTrail data-event intelligence via Athena | 🚧 In progress (8.1 ✅) |
+| 8 | CloudTrail data-event intelligence via Athena | 🚧 In progress (8.1 ✅, 8.2 ✅) |
 
 ## Post-v1.0.0 ideas
 
@@ -162,15 +162,25 @@ invokes, DynamoDB item ops). Sliced into independently reviewable stages:
   must stay wildcards, and the rules that anchor partial coverage to its
   restricted dimensions.
 - **8.2 — Athena transport client (`collectors/cloudtrail_athena.py`) —
-  in review.** The query lifecycle only: start → poll → page results,
-  provider-neutral error translation, a read-only three-operation API
-  surface (no `StopQueryExecution` on timeout) for trusted internally
-  generated SQL — explicitly NOT a SELECT-only guarantee (Athena's dialect
-  allows writes; the module docstring carries the full
-  configuration-dependent IAM permission list), deliberately NOT
-  registered in the collector factory.
-- **8.3 — Result parser (upcoming).** Turn `AthenaQueryResult` rows into
-  the 8.1 coverage models.
+  ✅ COMPLETE (PR #9, merged 2026-12-12).** The query lifecycle only:
+  start → poll → page results, provider-neutral error translation, a
+  read-only three-operation API surface (no `StopQueryExecution` on
+  timeout) for trusted internally generated SQL — explicitly NOT a
+  SELECT-only guarantee (the full configuration-dependent IAM permission
+  list lives in the module docstring); deliberately NOT registered in
+  the collector factory.
+- **8.3 — Result parser (`collectors/cloudtrail_athena_parser.py`) —
+  in review.** Turns `AthenaQueryResult` rows into the 8.1 activity
+  models: each row carries one full CloudTrail record JSON in a single
+  column (default `message`, overridable — full records because
+  `GetQueryResults` renders STRUCT/ARRAY columns as lossy Hive text). A
+  pure module-level function, no API calls; principal resolution and
+  field coercion reused from `aws_collector` (imported, not
+  duplicated); skip rules mirror the `lookup_events` parser
+  (non-`AwsApiCall`, missing source/action/timestamp, corrupt/NULL
+  records); every event carries `eventCategory`, normalized `resources`
+  and `ingestion_source: cloudtrail:s3-athena`. SQL construction stays
+  in 8.4.
 - **8.4 — Coverage wiring (upcoming).** Feed the coverage records into
   the unified snapshot — the schema change lands here, not in 8.2.
 - **8.5 — Analyzer decisions (upcoming).** Coverage-aware unknown-usage
