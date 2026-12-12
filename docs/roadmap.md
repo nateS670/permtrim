@@ -15,6 +15,7 @@ the unified snapshot schema.
 | 4 | Terraform generation with LLM + guardrail (Ollama / Llama-3) | ✅ Complete (0.2.0) |
 | 5 | Azure integration (`collectors/azure_collector.py`) | ✅ Complete (1.0.0) |
 | 7 | Live AWS IAM Policy Simulator verification (`llm/simulator.py`) | ✅ Complete (post-1.0.0) |
+| 8 | CloudTrail data-event intelligence via Athena | 🚧 In progress (8.1 ✅) |
 
 ## Post-v1.0.0 ideas
 
@@ -143,6 +144,34 @@ role JSON).
 
 ## Task 6 remaining candidates (per feedback)
 
-- CloudTrail → S3 → Athena pipeline (to go beyond the 90-day lookup limit).
 - CI: GitHub Actions — pytest + ruff + mypy; Neo4j with testcontainers.
 - `permtrim report` command: HTML report generation.
+
+## Task 8 — CloudTrail data-event intelligence (Athena) — 🚧 IN PROGRESS
+
+`cloudtrail:lookup_events` (Task 1) is bounded by two hard AWS limits: 90
+days of history and management events only. Task 8 reads the trail's
+S3 → Athena deliveries instead — as far back as the trail keeps its S3
+objects, and including the recorded data events (`s3:GetObject`, Lambda
+invokes, DynamoDB item ops). Sliced into independently reviewable stages:
+
+- **8.1 — Coverage models (`models/activity.py`) — ✅ COMPLETE (PR #8,
+  merged 2026-12-12).** The permission-coverage vocabulary: which
+  CloudTrail query dimensions an event can answer (`eventSource`,
+  `eventName`, `resources.type`, ...), which values are certifiable vs.
+  must stay wildcards, and the rules that anchor partial coverage to its
+  restricted dimensions.
+- **8.2 — Athena transport client (`collectors/cloudtrail_athena.py`) —
+  in review.** The query lifecycle only: start → poll → page results,
+  provider-neutral error translation, a read-only three-operation API
+  surface (no `StopQueryExecution` on timeout) for trusted internally
+  generated SQL — explicitly NOT a SELECT-only guarantee (Athena's dialect
+  allows writes; the module docstring carries the full
+  configuration-dependent IAM permission list), deliberately NOT
+  registered in the collector factory.
+- **8.3 — Result parser (upcoming).** Turn `AthenaQueryResult` rows into
+  the 8.1 coverage models.
+- **8.4 — Coverage wiring (upcoming).** Feed the coverage records into
+  the unified snapshot — the schema change lands here, not in 8.2.
+- **8.5 — Analyzer decisions (upcoming).** Coverage-aware unknown-usage
+  semantics for data-plane actions.
