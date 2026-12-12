@@ -163,9 +163,12 @@ invokes, DynamoDB item ops). Sliced into independently reviewable stages:
   restricted dimensions.
 - **8.2 — Athena transport client (`collectors/cloudtrail_athena.py`) —
   in review.** The query lifecycle only: start → poll → page results,
-  provider-neutral error translation, read-only against the account
-  (exactly three Athena operations, no `StopQueryExecution` on timeout),
-  deliberately NOT registered in the collector factory.
+  provider-neutral error translation, a read-only three-operation API
+  surface (no `StopQueryExecution` on timeout) for trusted internally
+  generated SQL — explicitly NOT a SELECT-only guarantee (Athena's dialect
+  allows writes; the module docstring carries the full
+  configuration-dependent IAM permission list), deliberately NOT
+  registered in the collector factory.
 - **8.3 — Result parser (upcoming).** Turn `AthenaQueryResult` rows into
   the 8.1 coverage models.
 - **8.4 — Coverage wiring (upcoming).** Feed the coverage records into

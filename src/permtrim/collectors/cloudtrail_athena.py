@@ -17,19 +17,36 @@ events. This module pins the transport contract first, so the later
 data-mapping slices (8.3 parser, 8.4 coverage wiring, 8.5 analyzer
 decisions) stay pure and independently testable.
 
-Read-only by construction
--------------------------
+Read-only API surface — not a SELECT-only guarantee
+----------------------------------------------------
 Exactly THREE Athena operations are ever issued:
 
 * ``StartQueryExecution`` — submit SQL for execution;
 * ``GetQueryExecution`` — poll the query's state;
 * ``GetQueryResults`` — page through the finished result set.
 
-No table, partition or workgroup is ever created, and the user's
-CloudTrail configuration is never modified. On a polling-budget overrun the
-query is NOT stopped (no ``StopQueryExecution``, no hidden writes) — the
-overrun surfaces as :class:`AthenaTimeoutError` and the query is left to
-finish or fail on its own.
+That keeps this module's own API surface read-only: no Athena
+management/DML operations are called, an exhausted polling budget is
+reported rather than stopped (no ``StopQueryExecution``, no hidden
+writes), no Glue or S3 API is called directly, and the user's CloudTrail
+configuration is never modified.
+
+What that does NOT guarantee is the effect of the SQL itself.
+``start_query`` submits the caller's SQL verbatim, and Athena's SQL
+dialect includes writes — ``CREATE TABLE AS SELECT``, ``INSERT INTO``,
+... — so whatever the statements do is the CALLER's responsibility. This
+module is a transport for trusted, internally generated queries only:
+permtrim builds its own SQL in the 8.4 query-construction layer, and
+untrusted SQL must never reach ``start_query``. A "starts with SELECT"
+string check is deliberately NOT implemented — comments, CTEs and
+Athena's multi-statement forms defeat it, so it would be a false
+guarantee rather than a real one.
+
+One side effect also sits outside this module's calls: Athena writes the
+query's result files to the configured ``output_location`` in S3 on the
+caller's behalf, where they persist and incur storage cost until a bucket
+lifecycle rule cleans them up. "Read-only" therefore describes the
+client's API surface, not the query run's footprint.
 
 Cost discipline (the caller's contract)
 ---------------------------------------
@@ -42,11 +59,33 @@ Deliberate boundary (per the Task 8.2 plan): an independent client, NOT a
 collector — not registered in the factory, no snapshot merge, no CLI flag;
 that wiring belongs to 8.3/8.4.
 
-Required IAM permissions (read-only)
-------------------------------------
-``athena:StartQueryExecution``, ``athena:GetQueryExecution``,
-``athena:GetQueryResults`` — plus read access to the trail's S3 objects
-behind the Glue table.
+Required IAM permissions (configuration-dependent)
+----------------------------------------------------
+``athena:StartQueryExecution``, ``athena:GetQueryExecution`` and
+``athena:GetQueryResults`` are the Athena API actions the client itself
+needs. A running query then touches further services under the calling
+principal, so grant, as the configuration requires:
+
+* **CloudTrail source data** — ``s3:GetObject`` (plus ``s3:ListBucket``)
+  on the trail's log location backing the Glue table, i.e. the objects
+  the query actually scans.
+* **Query results location** — ``s3:PutObject`` on the configured
+  ``output_location``: Athena writes the result files there on the
+  caller's behalf. ``s3:GetObject`` on that same prefix is ALSO required —
+  ``GetQueryResults`` pages the result files back out of S3, and AWS
+  documents that read access to the result location for it.
+* **Glue Data Catalog** — read access to the database/table the query
+  resolves against (``glue:GetDatabase``, ``glue:GetTable``,
+  ``glue:GetPartitions`` / ``glue:BatchGetPartition``) when the Glue
+  catalog is the metastore, which is Athena's default.
+* **Encryption** — when the source bucket or the result location uses
+  SSE-KMS, the matching ``kms:Decrypt`` (reads) and
+  ``kms:GenerateDataKey`` (result writes) grants on the CMKs.
+
+The client's three-operation surface needs no Athena DDL/management
+permissions and performs no direct S3 or Glue writes of its own — but
+submitted SQL can require more, which is one more reason the SQL must
+stay internally generated (see above).
 """
 
 from __future__ import annotations
@@ -55,7 +94,7 @@ import logging
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from enum import Enum
 from typing import Any, cast
 
@@ -195,7 +234,9 @@ class CloudTrailAthenaConfig:
         region: Query region; ``None`` uses the default chain
             (``AWS_DEFAULT_REGION`` / instance metadata).
         poll_interval_s: Delay between two ``GetQueryExecution`` polls.
-        timeout_s: Total polling budget before :class:`AthenaTimeoutError`.
+        timeout_s: Total polling budget before :class:`AthenaTimeoutError`
+            — approximate: enforced between polls, never inside an
+            in-flight request (see :meth:`CloudTrailAthenaClient.wait_for_query`).
         page_size: ``GetQueryResults`` ``MaxResults`` per page (1..1000).
         clock: Injectable now-supplier — submission/completion timestamps
             and the timeout budget become deterministic in tests.
@@ -398,7 +439,11 @@ class CloudTrailAthenaClient:
 
         Args:
             sql: The SQL to execute, unchanged — the client refuses blank
-                SQL but never rewrites queries.
+                SQL but never rewrites queries. Must be trusted,
+                internally generated SQL: Athena's dialect allows writes
+                (CTAS, ``INSERT INTO``), so what the statements do is the
+                caller's responsibility (see the module docstring — there
+                is deliberately no "looks like SELECT" check).
 
         Raises:
             CollectorConfigError: blank SQL, or unusable plumbing (no region).
@@ -441,6 +486,13 @@ class CloudTrailAthenaClient:
         injectable via the config, so tests run with a deterministic fake
         clock and no real sleeps.
 
+        Budget semantics: the deadline is re-checked BEFORE every poll and
+        each sleep is capped to the budget still remaining, so the waited
+        time never exceeds ``timeout_s`` on the injected clock. An in-flight
+        ``GetQueryExecution`` is never interrupted (botocore's per-request
+        read timeout is 30s), so in wall-clock terms the budget is
+        approximate: an overrun can trail by up to one request.
+
         Args:
             query_id: The ``QueryExecutionId`` returned by :meth:`start_query`.
 
@@ -453,7 +505,19 @@ class CloudTrailAthenaClient:
             The final ``QueryExecution`` payload (status, statistics, ...).
         """
         started = self._config.clock()
+        deadline = started + timedelta(seconds=self._config.timeout_s)
+        state = AthenaQueryState.QUEUED
         while True:
+            now = self._config.clock()
+            elapsed = (now - started).total_seconds()
+            if now >= deadline:
+                raise AthenaTimeoutError(
+                    f"Athena query {query_id} still {state.value} after {elapsed:.0f}s "
+                    f"(timeout_s={self._config.timeout_s:.0f}); the query was NOT stopped "
+                    "— it keeps running server-side.",
+                    query_id=query_id,
+                    budget_s=self._config.timeout_s,
+                )
             response = self._call_api("get_query_execution", QueryExecutionId=query_id)
             execution = cast(dict[str, Any], response.get("QueryExecution") or {})
             status = cast(dict[str, Any], execution.get("Status") or {})
@@ -470,24 +534,18 @@ class CloudTrailAthenaClient:
                     state=state,
                     reason=str(reason) if reason else None,
                 )
-            now = self._config.clock()
-            elapsed = (now - started).total_seconds()
-            if elapsed >= self._config.timeout_s:
-                raise AthenaTimeoutError(
-                    f"Athena query {query_id} still {state.value} after {elapsed:.0f}s "
-                    f"(timeout_s={self._config.timeout_s:.0f}); the query was NOT stopped "
-                    "— it keeps running server-side.",
-                    query_id=query_id,
-                    budget_s=self._config.timeout_s,
-                )
+            remaining = (deadline - self._config.clock()).total_seconds()
+            sleep_for = min(self._config.poll_interval_s, max(remaining, 0.0))
             self._log.debug(
-                "Athena query %s %s after %.0fs — sleeping %.1fs",
+                "Athena query %s %s after %.0fs — sleeping %.1fs (budget left: %.0fs)",
                 query_id,
                 state.value,
                 elapsed,
-                self._config.poll_interval_s,
+                sleep_for,
+                remaining,
             )
-            self._config.sleep(self._config.poll_interval_s)
+            if sleep_for > 0:
+                self._config.sleep(sleep_for)
 
     def fetch_results(self, query_id: str) -> tuple[list[str], list[list[str | None]]]:
         """Page through the finished result set of a SUCCEEDED query.

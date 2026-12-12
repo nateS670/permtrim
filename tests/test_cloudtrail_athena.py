@@ -123,6 +123,26 @@ class FakeClock:
         return now
 
 
+class SleepClock:
+    """Clock whose time advances only by the durations actually slept.
+
+    API calls are instantaneous on this clock, so the slept durations
+    alone decide when the polling deadline is hit — exactly what the
+    budget-capping tests need to observe.
+    """
+
+    def __init__(self) -> None:
+        self.now = T0
+        self.slept: list[float] = []
+
+    def __call__(self) -> datetime:
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        self.slept.append(seconds)
+        self.now += timedelta(seconds=seconds)
+
+
 # --------------------------------------------------------------------------- #
 # Configuration validation
 # --------------------------------------------------------------------------- #
@@ -308,15 +328,53 @@ def test_wait_for_query_unrecognized_state_fails_closed_as_unknown() -> None:
 def test_wait_for_query_budget_exhaustion_raises_timeout() -> None:
     client, stubber = stubbed_client()
     client._config.clock = FakeClock(step_s=10.0)  # 10s per clock call; timeout_s=30
-    for _ in range(3):
-        stubber.add_response(
-            "get_query_execution", execution_payload("RUNNING"), expected_params={"QueryExecutionId": QID}
-        )
+    # Exactly ONE poll is registered: the deadline is re-checked before
+    # every poll, so no second API request may happen once the budget is
+    # spent — a Stubber failure here would mean an extra call slipped in.
+    stubber.add_response(
+        "get_query_execution", execution_payload("RUNNING"), expected_params={"QueryExecutionId": QID}
+    )
     with stubber, pytest.raises(AthenaTimeoutError) as excinfo:
         client.wait_for_query(QID)
     assert excinfo.value.query_id == QID
     assert excinfo.value.budget_s == 30.0
     assert "NOT stopped" in str(excinfo.value)
+
+
+def test_wait_for_query_sleep_is_capped_to_the_remaining_budget() -> None:
+    """A 60s poll interval must not overshoot a 5s budget: the sleep is capped."""
+    client, stubber = stubbed_client()
+    clock = SleepClock()
+    client._config.clock = clock
+    client._config.sleep = clock.sleep
+    client._config.poll_interval_s = 60.0
+    client._config.timeout_s = 5.0
+    stubber.add_response(
+        "get_query_execution", execution_payload("RUNNING"), expected_params={"QueryExecutionId": QID}
+    )
+    with stubber, pytest.raises(AthenaTimeoutError):
+        client.wait_for_query(QID)
+
+    assert clock.slept == [5.0]  # capped to the budget, not the 60s interval
+
+
+def test_wait_for_query_final_sleep_is_trimmed_to_the_budget_left() -> None:
+    """Multi-poll tail: last sleep shrinks to the leftover budget (2s interval, 5s budget)."""
+    client, stubber = stubbed_client()
+    clock = SleepClock()
+    client._config.clock = clock
+    client._config.sleep = clock.sleep
+    client._config.poll_interval_s = 2.0
+    client._config.timeout_s = 5.0
+    for _ in range(3):
+        stubber.add_response(
+            "get_query_execution", execution_payload("RUNNING"), expected_params={"QueryExecutionId": QID}
+        )
+    with stubber, pytest.raises(AthenaTimeoutError):
+        client.wait_for_query(QID)
+
+    assert clock.slept == [2.0, 2.0, 1.0]
+    assert sum(clock.slept) == 5.0  # never a second over the budget
 
 
 # --------------------------------------------------------------------------- #
