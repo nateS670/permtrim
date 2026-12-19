@@ -464,6 +464,82 @@ def test_fetch_results_applies_configured_page_size() -> None:
 
 
 # --------------------------------------------------------------------------- #
+# The header flag (Task 8.4): UTILITY statements carry no SELECT header row
+# --------------------------------------------------------------------------- #
+
+
+def test_fetch_results_without_header_keeps_the_first_row() -> None:
+    """SHOW PARTITIONS/DESCRIBE results start with data: header=False must
+    not drop the first partition."""
+    client, stubber = stubbed_client()
+    stubber.add_response(
+        "get_query_results",
+        result_set(
+            rows=[["eventdate=2026/11/05"], ["eventdate=2026/11/06"]],
+            columns=["partition"],
+            header=False,
+        ),
+        expected_params={"QueryExecutionId": QID, "MaxResults": ATHENA_MAX_PAGE_SIZE},
+    )
+    with stubber:
+        columns, rows = client.fetch_results(QID, header=False)
+
+    assert columns == ["partition"]
+    assert rows == [["eventdate=2026/11/05"], ["eventdate=2026/11/06"]]
+
+
+def test_fetch_results_header_flag_only_applies_to_the_first_page() -> None:
+    """Page 2+ never carries a header row — the flag must leave them alone."""
+    client, stubber = stubbed_client()
+    stubber.add_response(
+        "get_query_results",
+        {
+            "ResultSet": result_set(rows=[["a"]], columns=["col"], header=False)["ResultSet"],
+            "NextToken": "p2",
+        },
+        expected_params={"QueryExecutionId": QID, "MaxResults": ATHENA_MAX_PAGE_SIZE},
+    )
+    stubber.add_response(
+        "get_query_results",
+        {"ResultSet": result_set(rows=[["b"]], columns=["col"], header=False)["ResultSet"]},
+        expected_params={"QueryExecutionId": QID, "MaxResults": ATHENA_MAX_PAGE_SIZE, "NextToken": "p2"},
+    )
+    with stubber:
+        _, rows = client.fetch_results(QID, header=False)
+
+    assert rows == [["a"], ["b"]]
+
+
+def test_execute_query_passes_the_header_flag_through() -> None:
+    """The composed lifecycle forwards header=False (the partition-verification
+    path of the 8.4 ingestion stage)."""
+    show_sql = 'SHOW PARTITIONS "default"."cloudtrail_events"'
+    client, stubber = stubbed_client()
+    stubber.add_response(
+        "start_query_execution",
+        {"QueryExecutionId": QID},
+        expected_params={
+            "QueryString": show_sql,
+            "QueryExecutionContext": {"Database": "default"},
+            "ResultConfiguration": {"OutputLocation": "s3://permtrim-athena-results/prefix/"},
+        },
+    )
+    stubber.add_response(
+        "get_query_execution", execution_payload("SUCCEEDED"), expected_params={"QueryExecutionId": QID}
+    )
+    stubber.add_response(
+        "get_query_results",
+        result_set(rows=[["eventdate=2026/11/05"]], columns=["partition"], header=False),
+        expected_params={"QueryExecutionId": QID, "MaxResults": ATHENA_MAX_PAGE_SIZE},
+    )
+    with stubber:
+        result = client.execute_query(show_sql, header=False)
+
+    assert result.rows == [["eventdate=2026/11/05"]]  # the partition survived
+    assert result.sql == show_sql
+
+
+# --------------------------------------------------------------------------- #
 # Error translation at the API chokepoint
 # --------------------------------------------------------------------------- #
 

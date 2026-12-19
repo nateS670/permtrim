@@ -41,8 +41,8 @@ skip rules, so both transports feed identical models:
 
 * ``event_id`` <- ``eventID``;
 * ``principal`` <- ``userIdentity`` via the shared resolver
-  (:func:`aws_collector._resolve_cloudtrail_principal` — imported, not
-  duplicated);
+  (:func:`cloudtrail_shared._resolve_cloudtrail_principal` — imported,
+  not duplicated);
 * ``service``/``action`` <- ``_service_from_event_source`` + eventName;
 * ``is_error`` <- ``errorCode``/``errorMessage`` (the code is kept when
   a string);
@@ -77,13 +77,13 @@ from typing import Any
 
 from ..errors import CollectorConfigError
 from ..models.activity import ActivityEvent
-from .aws_collector import (
+from .cloudtrail_athena import AthenaQueryResult
+from .cloudtrail_shared import (
     _coerce_bool,
     _parse_iso_utc,
     _resolve_cloudtrail_principal,
     _service_from_event_source,
 )
-from .cloudtrail_athena import AthenaQueryResult
 
 __all__ = [
     "ATHENA_INGESTION_SOURCE",

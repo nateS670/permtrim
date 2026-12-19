@@ -15,7 +15,7 @@ the unified snapshot schema.
 | 4 | Terraform generation with LLM + guardrail (Ollama / Llama-3) | ✅ Complete (0.2.0) |
 | 5 | Azure integration (`collectors/azure_collector.py`) | ✅ Complete (1.0.0) |
 | 7 | Live AWS IAM Policy Simulator verification (`llm/simulator.py`) | ✅ Complete (post-1.0.0) |
-| 8 | CloudTrail data-event intelligence via Athena | 🚧 In progress (8.1 ✅, 8.2 ✅) |
+| 8 | CloudTrail data-event intelligence via Athena | 🚧 In progress (8.1–8.3 ✅, 8.4 in review) |
 
 ## Post-v1.0.0 ideas
 
@@ -169,19 +169,51 @@ invokes, DynamoDB item ops). Sliced into independently reviewable stages:
   SELECT-only guarantee (the full configuration-dependent IAM permission
   list lives in the module docstring); deliberately NOT registered in
   the collector factory.
-- **8.3 — Result parser (`collectors/cloudtrail_athena_parser.py`) —
-  in review.** Turns `AthenaQueryResult` rows into the 8.1 activity
-  models: each row carries one full CloudTrail record JSON in a single
-  column (default `message`, overridable — full records because
-  `GetQueryResults` renders STRUCT/ARRAY columns as lossy Hive text). A
-  pure module-level function, no API calls; principal resolution and
-  field coercion reused from `aws_collector` (imported, not
+- **8.3 — Result parser (`collectors/cloudtrail_athena_parser.py`) — ✅
+  COMPLETE (PR #10, merged 2026-12-12).** Turns `AthenaQueryResult` rows
+  into the 8.1 activity models: each row carries one full CloudTrail record
+  JSON in a single column (default `message`, overridable — full records
+  because `GetQueryResults` renders STRUCT/ARRAY columns as lossy Hive
+  text). A pure module-level function, no API calls; principal resolution
+  and field coercion reused via `cloudtrail_shared` (imported, not
   duplicated); skip rules mirror the `lookup_events` parser
   (non-`AwsApiCall`, missing source/action/timestamp, corrupt/NULL
   records); every event carries `eventCategory`, normalized `resources`
-  and `ingestion_source: cloudtrail:s3-athena`. SQL construction stays
-  in 8.4.
-- **8.4 — Coverage wiring (upcoming).** Feed the coverage records into
-  the unified snapshot — the schema change lands here, not in 8.2.
+  and `ingestion_source: cloudtrail:s3-athena`.
+- **8.4 — Athena pipeline + coverage wiring (`cloudtrail_athena_query.py`,
+  `cloudtrail_coverage.py`, `cloudtrail_athena_ingest.py`, `cloudtrail_shared.py`,
+  `aws_collector.py`) — in review.** Connects transport (8.2) and parser
+  (8.3) to real CloudTrail data, in five pieces: (1) **SQL construction by
+  grammar** — the closed-form day-bounded SELECT returning full record JSON
+  plus the metastore-only `SHOW PARTITIONS` (identifiers quoted, literals
+  only strftime-rendered days and one category value — a real guarantee, not
+  a starts-with-SELECT check); the partition column is required, so every
+  query is scan-bounded (8.2's cost discipline enforced by the generator).
+  (2) **Partition verification** — `window_complete` requires every day of
+  the window to exist as a partition (a missing day cannot distinguish
+  "no events" from "not loaded"; fail-closed), with `SHOW PARTITIONS`
+  submitted `header=False` because UTILITY statements carry no SELECT
+  header row (Task 8.2's `fetch_results`/`execute_query` gained the opt-in
+  `header` flag for that). (3) **Coverage translation** — trail settings
+  (`describe_trails` + `get_event_selectors`) become the 8.1 coverage
+  models: advanced `eventCategory=Data` entries and basic `DataResources`
+  translate to selector groups (S3 bucket ARNs boundary-exact via
+  `StartsWith(bucket + "/")`, Lambda exact, DDB streams exact, all-ARN
+  values unconstrained), single-region trails anchor their home region,
+  trails must predate the window, and data coverage is never `complete`
+  (type-anchored by AWS's own selector requirements). (4) **Snapshot
+  wiring** — `AWSCollectorConfig.athena_transport` + `athena_table` opt the
+  collector into the stage: data events are ingested over the same window
+  (category-filtered, window-trimmed, deduplicated by `eventID`), the
+  `ActivityLog` always carries an `ActivityCoverage` block (the schema
+  change lands here, as planned), and windows beyond 90 days become legal
+  (lookup reads its last 90 days, Athena the full window, management
+  coverage honestly reports `partial`). (5) **Fail-closed validation** — no
+  data-event selectors anywhere means `not_configured` (never an empty
+  scope masquerading as unrestricted); unreadable selectors mean `unknown`;
+  an Athena failure means `unavailable` with the lookup events intact.
+  Shared CloudTrail primitives moved from `aws_collector` into
+  `cloudtrail_shared` (the wiring would otherwise create an import cycle;
+  imported, still not duplicated).
 - **8.5 — Analyzer decisions (upcoming).** Coverage-aware unknown-usage
   semantics for data-plane actions.

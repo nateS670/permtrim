@@ -11,15 +11,27 @@ Pipeline
 2. **Dynamic side** — ``cloudtrail.lookup_events`` over the requested window;
    every event is normalized into ``(principal, service:action, is_error)``.
    Assumed-role sessions are folded back onto the IAM *role* entity so that
-   usage joins the static snapshot by role name.
+   usage joins the static snapshot by role name. When the Athena stage is
+   configured (Task 8.4: ``AWSCollectorConfig.athena_transport`` +
+   ``athena_table``), data events from the trail's S3 → Athena deliveries
+   are ingested over the same window (category-filtered, window-trimmed,
+   deduplicated by ``eventID``), the trail settings are translated into
+   the Task 8.1 coverage models, and the returned :class:`ActivityLog`
+   always carries an :class:`ActivityCoverage` block — the fail-closed
+   states (``not_configured`` / ``unknown`` / ``unavailable``) land there,
+   so a visibility gap can never masquerade as full coverage.
 3. **Merge** — performed by :meth:`BaseCollector._assemble_unified`, producing
    the provider-neutral JSON consumed by the analyzer / graph / LLM stages.
 
 Operational limits of ``lookup_events`` (constraints of the AWS API itself)
 --------------------------------------------------------------------------
-* History is limited to the **last 90 days** → ``lookback_days`` must be <= 90.
-  Longer windows require a CloudTrail → S3 → Athena pipeline (planned seam:
-  :meth:`_fetch_lookup_events`).
+* History is limited to the **last 90 days** → without the Athena stage,
+  ``lookback_days`` must be <= 90. With the stage configured (Task 8.4),
+  longer windows become legal: ``lookup_events`` still reads only the
+  last 90 days of the window (:meth:`_lookup_window` clips the query —
+  the management-events coverage then honestly reports ``partial`` with
+  ``window_complete`` unset), while the Athena side ingests data events
+  over the full window.
 * At most **10,000 events** are returned → the result is marked
   ``window.truncated = true`` when the cap is hit. NOTE: ``truncated=false``
   only means the event-count cap was not hit — it is NOT a completeness
@@ -27,18 +39,26 @@ Operational limits of ``lookup_events`` (constraints of the AWS API itself)
 * Event history is **regional** → one collector instance queries one region;
   instantiate per region and merge for multi-region coverage.
 * ``lookup_events`` searches **management events only**. Data-plane actions
-  (``s3:GetObject``, Lambda invokes, DynamoDB item ops, QLDB) are NEVER
-  returned by this API — not even when a trail records data events (those go
-  to S3 / CloudTrail Lake, a different pipeline). The analyzer therefore
-  treats unused-looking data-plane grants as *unknown usage* rather than
-  confirmed excess, and the tightener stops for principals holding them
-  (see ``PrincipalFinding.unknown_usage_actions``).
+  (``s3:GetObject``, Lambda invokes, DynamoDB item ops) never appear there —
+  Task 8.4 reads them from the trail's S3 deliveries through Athena
+  (:mod:`permtrim.collectors.cloudtrail_athena_ingest`) when the stage is
+  configured. Without it, data events stay uncollected and the coverage
+  block says ``not_configured``; the analyzer then treats unused-looking
+  data-plane grants as *unknown usage* rather than confirmed excess, and
+  the tightener stops for principals holding them (see
+  ``PrincipalFinding.unknown_usage_actions``).
 * Events lag ~15 minutes behind → a safety buffer is subtracted from ``end``.
 
 Required IAM permissions (read-only)
 ------------------------------------
 ``sts:GetCallerIdentity``, ``iam:GetAccountAuthorizationDetails``,
 ``iam:GetPolicy``, ``iam:GetPolicyVersion``, ``cloudtrail:LookupEvents``
+(lookup side); ``cloudtrail:DescribeTrails``,
+``cloudtrail:GetTrailStatus`` and ``cloudtrail:GetEventSelectors`` (the
+coverage evidence — always fetched when the Athena stage is configured);
+plus, only when the stage is configured, the Athena transport's three
+operations and the configuration-dependent S3/Glue/KMS reads itemized in
+:mod:`permtrim.collectors.cloudtrail_athena`.
 """
 
 from __future__ import annotations
@@ -46,7 +66,6 @@ from __future__ import annotations
 import json
 import logging
 import urllib.parse
-from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, ClassVar
@@ -70,11 +89,14 @@ from ..errors import (
     ThrottlingError,
 )
 from ..models.activity import (
+    ActivityCoverage,
     ActivityEvent,
     ActivityLog,
     ActivityWindow,
-    PrincipalKind,
+    CoverageStatus,
+    EventCoverage,
     PrincipalRef,
+    SelectorOperator,
     summarize_usage,
 )
 from ..models.iam import (
@@ -87,6 +109,24 @@ from ..models.iam import (
     PolicyKind,
 )
 from .base import BaseCollector, CollectorConfig
+from .cloudtrail_athena import CloudTrailAthenaClient, CloudTrailAthenaConfig
+from .cloudtrail_athena_ingest import ingest_athena_events
+from .cloudtrail_athena_parser import ATHENA_INGESTION_SOURCE
+from .cloudtrail_athena_query import CloudTrailTableSpec
+from .cloudtrail_coverage import (
+    TrailSelectorEvidence,
+    data_events_configured,
+    translate_data_event_coverage,
+    translate_management_coverage,
+)
+from .cloudtrail_shared import (
+    _AUTH_ERROR_CODES,
+    _THROTTLE_CODES,
+    _coerce_bool,
+    _parse_iso_utc,
+    _resolve_cloudtrail_principal,
+    _service_from_event_source,
+)
 
 __all__ = ["AWSCollectorConfig", "AWSCollector"]
 
@@ -104,150 +144,17 @@ LOOKUP_PAGE_SIZE = 50
 CLOUDTRAIL_INGESTION_LAG = timedelta(minutes=15)
 """Safety buffer subtracted from the window end (event ingestion delay)."""
 
-_AUTH_ERROR_CODES = frozenset(
-    {
-        "AuthFailure",
-        "InvalidClientTokenId",
-        "UnrecognizedClientException",
-        "SignatureDoesNotMatch",
-        "MissingAuthenticationToken",
-        "AccessDenied",
-    }
-)
-_THROTTLE_CODES = frozenset(
-    {
-        "Throttling",
-        "ThrottlingException",
-        "RequestLimitExceeded",
-        "PriorRequestNotComplete",
-        "ProvisionedThroughputExceededException",
-    }
-)
+# The CloudTrail parsing/error-code primitives this module used to define
+# itself (and the Athena stack imported back) live in
+# :mod:`permtrim.collectors.cloudtrail_shared` since Task 8.4: this module
+# now depends on the Athena stack (transport, ingestion, coverage), so the
+# old arrangement — the Athena parser importing THIS module — would be an
+# import cycle. Imported above, still not duplicated.
 
 
 # --------------------------------------------------------------------------- #
 # Module-level helpers (pure functions — easy to unit-test in isolation)
 # --------------------------------------------------------------------------- #
-
-
-def _parse_iso_utc(value: Any) -> datetime | None:
-    """Parse an ISO-8601 timestamp (CloudTrail ``eventTime`` style) to aware UTC.
-
-    Handles the ``Z`` suffix on Python versions where ``fromisoformat``
-    does not (>= 3.10 support matrix) and treats naive input as UTC.
-    """
-    if not isinstance(value, str) or not value.strip():
-        return None
-    candidate = value.strip()
-    if candidate.endswith(("Z", "z")):
-        candidate = candidate[:-1] + "+00:00"
-    try:
-        parsed = datetime.fromisoformat(candidate)
-    except ValueError:
-        return None
-    if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=timezone.utc)
-    return parsed
-
-
-def _service_from_event_source(event_source: str) -> str:
-    """Map a CloudTrail ``eventSource`` (``s3.amazonaws.com``) to a service prefix (``s3``)."""
-    source = event_source.strip().lower()
-    for suffix in (".amazonaws.com.cn", ".amazonaws.com"):
-        if source.endswith(suffix):
-            return source[: -len(suffix)]
-    return source.split(".", 1)[0]
-
-
-def _resource_name_from_arn(arn: Any) -> str | None:
-    """Extract the entity name from an IAM/STS ARN (last path segment)."""
-    if not isinstance(arn, str) or not arn:
-        return None
-    resource = arn.split(":", 5)[-1]  # e.g. "user/path/alice", "assumed-role/Role/Session"
-    name = resource.rsplit("/", 1)[-1]
-    return name or None
-
-
-def _session_name_from_identity(user_identity: dict[str, Any]) -> str | None:
-    """Best-effort session name for temporary credentials (assumed-role / federated)."""
-    arn = user_identity.get("arn")
-    if isinstance(arn, str) and "/" in arn:
-        tail = arn.rsplit("/", 1)[-1]
-        if tail:
-            return tail
-    principal_id = user_identity.get("principalId")
-    if isinstance(principal_id, str) and ":" in principal_id:
-        tail = principal_id.rsplit(":", 1)[-1]
-        if tail:
-            return tail
-    return None
-
-
-def _resolve_cloudtrail_principal(parsed: Mapping[str, Any], fallback: str | None) -> PrincipalRef:
-    """Derive a durable :class:`PrincipalRef` from a CloudTrail ``userIdentity``.
-
-    Assumed-role sessions are attributed to the *role* (the analyzable
-    entity); the ephemeral session name is kept in ``PrincipalRef.session``.
-    ``fallback`` is a flat caller-supplied user name (the ``Username``
-    column of ``lookup_events``), used when the embedded identity block
-    is missing. Shared by the ``lookup_events`` parser in this module and
-    the Athena record parser
-    (:mod:`permtrim.collectors.cloudtrail_athena_parser`) — imported
-    there, not duplicated.
-    """
-    identity = parsed.get("userIdentity")
-    if not isinstance(identity, dict):
-        identity = {}
-    identity_type = identity.get("type")
-    account_id = identity.get("accountId") if isinstance(identity.get("accountId"), str) else None
-
-    if identity_type == "IAMUser":
-        name = (
-            identity.get("userName") or _resource_name_from_arn(identity.get("arn")) or fallback or "unknown"
-        )
-        return PrincipalRef(PrincipalKind.USER, name, identity.get("arn"), None, account_id)
-
-    if identity_type == "AssumedRole":
-        issuer = (identity.get("sessionContext") or {}).get("sessionIssuer") or {}
-        role_arn = issuer.get("arn") or identity.get("arn")
-        name = issuer.get("userName") or _resource_name_from_arn(role_arn) or fallback or "unknown"
-        session = _session_name_from_identity(identity)
-        return PrincipalRef(PrincipalKind.ROLE, name, role_arn, session, account_id)
-
-    if identity_type == "Root":
-        root_arn = identity.get("arn") or f"arn:aws:iam::{account_id}:root"
-        return PrincipalRef(PrincipalKind.ROOT, "root", root_arn, None, account_id)
-
-    if identity_type in {"FederatedUser", "SAMLUser", "OIDCUser"}:
-        name = fallback or identity.get("userName") or "unknown"
-        return PrincipalRef(
-            PrincipalKind.FEDERATED,
-            name,
-            identity.get("arn"),
-            _session_name_from_identity(identity),
-            account_id,
-        )
-
-    name = (
-        fallback
-        or identity.get("userName")
-        or _resource_name_from_arn(identity.get("arn"))
-        or (identity.get("principalId") or "unknown")
-    )
-    return PrincipalRef(PrincipalKind.UNKNOWN, name, identity.get("arn"), None, account_id)
-
-
-def _coerce_bool(value: Any) -> bool | None:
-    """Normalize truthy API fields (CloudTrail sends ``"true"``/``"false"`` strings)."""
-    if isinstance(value, bool):
-        return value
-    if isinstance(value, str):
-        lowered = value.strip().lower()
-        if lowered == "true":
-            return True
-        if lowered == "false":
-            return False
-    return None
 
 
 def _coerce_policy_document(raw: Any, context: str) -> dict[str, Any] | None:
@@ -286,6 +193,66 @@ def _policy_kind_for_arn(arn: str) -> PolicyKind:
     return PolicyKind.CUSTOMER_MANAGED
 
 
+def _coerce_trail_started(raw: Any) -> datetime | None:
+    """Best-effort "when did this trail start logging" from ``get_trail_status``.
+
+    The classic API reports it in different shapes on different fields —
+    a timestamp (``StartLoggingTime``), an ISO-ish string
+    (``TimeLoggingStarted``) or an epoch-seconds string; anything
+    unreadable yields ``None``, and the coverage layer then fails closed
+    on the missing creation evidence.
+    """
+    if isinstance(raw, datetime):
+        return raw
+    if isinstance(raw, str):
+        if raw.strip().isdigit():
+            return datetime.fromtimestamp(int(raw), tz=timezone.utc)
+        return _parse_iso_utc(raw)
+    return None
+
+
+def _normalize_event_selector_response(response: Any) -> Any:
+    """Normalize one ``get_event_selectors`` response to the evidence shape.
+
+    The advanced wire form is flat — each ``FieldSelector`` carries its
+    ``Field`` plus one value-list per operator key
+    (``{"Field": "resources.type", "Equals": ["AWS::S3::Object"]}``) —
+    while the coverage layer reasons about ``{Field, Operator, Values}``
+    triples. Expanding each operator key into its own pseudo-selector
+    preserves CloudTrail's per-field semantics exactly (SELECT operators
+    OR, DESELECT operators AND, the two sets AND). Basic
+    ``EventSelectors`` entries need no adaptation; unrecognized shapes
+    pass through untouched and fail closed in the coverage layer.
+    """
+    if not isinstance(response, dict):
+        return response
+    advanced = response.get("AdvancedEventSelectors")
+    if not isinstance(advanced, list):
+        return response
+    normalized_entries: list[Any] = []
+    for entry in advanced:
+        if not isinstance(entry, dict) or not isinstance(entry.get("FieldSelectors"), list):
+            normalized_entries.append(entry)  # malformed — the coverage layer warns and fails closed
+            continue
+        field_selectors: list[Any] = []
+        for selector in entry["FieldSelectors"]:
+            if not isinstance(selector, dict):
+                field_selectors.append(selector)
+                continue
+            expanded = [
+                {
+                    "Field": selector.get("Field"),
+                    "Operator": operator.value,
+                    "Values": list(selector[operator.value]),
+                }
+                for operator in SelectorOperator
+                if isinstance(selector.get(operator.value), list) and selector.get(operator.value)
+            ]
+            field_selectors.extend(expanded or [selector])  # no recognized operator: pass through
+        normalized_entries.append({**entry, "FieldSelectors": field_selectors})
+    return {**response, "AdvancedEventSelectors": normalized_entries}
+
+
 # --------------------------------------------------------------------------- #
 # Configuration
 # --------------------------------------------------------------------------- #
@@ -305,6 +272,18 @@ class AWSCollectorConfig(CollectorConfig):
         lookup_page_size: Page size for ``lookup_events`` (1..50).
         request_timeout_s: Per-request connect/read timeout.
         max_attempts: Total attempts per call for botocore adaptive retries.
+        athena_transport: Transport settings for the S3/Athena data-event
+            stage (Task 8.4); ``None`` disables the stage. Must be set
+            together with ``athena_table``.
+        athena_table: Schema knowledge about the Athena table holding the
+            trail's S3 deliveries (partition column, record column, ...);
+            ``None`` disables the stage. Must be set together with
+            ``athena_transport``.
+
+    With the Athena stage configured, ``default_lookback_days`` (and
+    ``collect_activity(lookback_days=...)``) may exceed the 90-day
+    ``lookup_events`` limit — the lookup side is clipped to its reach and
+    the management-events coverage honestly reports ``partial``.
     """
 
     region: str | None = None
@@ -314,12 +293,30 @@ class AWSCollectorConfig(CollectorConfig):
     lookup_page_size: int = LOOKUP_PAGE_SIZE
     request_timeout_s: int = 30
     max_attempts: int = 8
+    # Task 8.4: the S3/Athena data-event stage. Both fields must be set
+    # together (the transport queries the table described by athena_table)
+    # or neither (stage off).
+    athena_transport: CloudTrailAthenaConfig | None = None
+    athena_table: CloudTrailTableSpec | None = None
 
     def __post_init__(self) -> None:
-        if not 1 <= self.default_lookback_days <= CLOUDTRAIL_MAX_LOOKBACK_DAYS:
+        if (self.athena_transport is None) != (self.athena_table is None):
+            raise CollectorConfigError(
+                "athena_transport and athena_table must be configured together — "
+                "the transport queries the table described by athena_table; "
+                "set both (stage on) or neither (stage off)."
+            )
+        athena_enabled = self.athena_transport is not None and self.athena_table is not None
+        if not self.default_lookback_days >= 1:
+            raise CollectorConfigError(
+                f"default_lookback_days must be >= 1; got {self.default_lookback_days}"
+            )
+        if not athena_enabled and self.default_lookback_days > CLOUDTRAIL_MAX_LOOKBACK_DAYS:
             raise CollectorConfigError(
                 f"default_lookback_days must be within 1..{CLOUDTRAIL_MAX_LOOKBACK_DAYS} "
-                f"(CloudTrail lookup_events history limit); got {self.default_lookback_days}"
+                f"(CloudTrail lookup_events history limit); got {self.default_lookback_days}. "
+                "Configure the Athena stage (athena_transport + athena_table) to "
+                "collect longer windows."
             )
         if not 1 <= self.lookup_page_size <= 50:
             raise CollectorConfigError(
@@ -351,6 +348,9 @@ class AWSCollector(BaseCollector):
         self._session: boto3.Session | None = None
         self._client_cache: dict[str, BaseClient] = {}
         self._account: dict[str, str] | None = None
+        # Task 8.4: the Athena transport, created on first use and cached so
+        # repeated collections share one client (and tests can inject one).
+        self._athena_client: CloudTrailAthenaClient | None = None
 
     # ------------------------------------------------------------- plumbing
 
@@ -476,19 +476,36 @@ class AWSCollector(BaseCollector):
         return snapshot
 
     def collect_activity(self, lookback_days: int | None = None) -> ActivityLog:
-        """Fetch observed API activity from CloudTrail event history.
+        """Fetch observed API activity: event history + the Athena stage (Task 8.4).
+
+        The lookup side always runs; the S3/Athena data-event stage runs only
+        when ``athena_transport`` + ``athena_table`` are configured. The
+        returned :class:`ActivityLog` always carries a coverage block: the
+        management-events side is complete only when the whole window lay
+        within lookup's 90-day reach and the event cap was not hit; the
+        data-events side is one of the fail-closed states (``not_configured``
+        when the stage is off or no trail records data events, ``unknown``
+        when the selectors cannot be read, ``unavailable`` when the record
+        query failed) or ``partial`` with the verified selector scope.
 
         Args:
             lookback_days: Window length; defaults to
-                ``config.default_lookback_days``. Must be within 1..90.
+                ``config.default_lookback_days``. Must be within 1..90
+                unless the Athena stage is configured, which legalizes
+                longer windows (the lookup side still reads only its last
+                90 days then).
 
         Returns:
             An :class:`ActivityLog` whose ``usage`` maps ``(kind, name)``
-            principals to aggregated action counts.
+            principals to aggregated action counts, with merged data
+            events (``ingestion_source: cloudtrail:s3-athena``) when the
+            stage ran.
         """
         days = lookback_days if lookback_days is not None else self._aws_config.default_lookback_days
         window = self._resolve_window(days)
-        raw_events, truncated = self._fetch_lookup_events(window)
+        athena_stage = self._athena_stage()
+        lookup_window = self._lookup_window(window)
+        raw_events, truncated = self._fetch_lookup_events(lookup_window)
         window.truncated = truncated
         events: list[ActivityEvent] = []
         for raw in raw_events:
@@ -496,22 +513,54 @@ class AWSCollector(BaseCollector):
             if parsed is not None:
                 events.append(parsed)
         self._log.info(
-            "CloudTrail: %d raw events, %d parsed, window %s..%s (truncated=%s)",
+            "CloudTrail lookup: %d raw events, %d parsed, window %s..%s (truncated=%s)",
             len(raw_events),
             len(events),
             window.start.isoformat(),
             window.end.isoformat(),
             truncated,
         )
-        return ActivityLog(window=window, events=events, usage=summarize_usage(events))
+
+        # Management coverage: complete only when the whole requested window
+        # was within lookup's 90-day reach and the event cap was not hit.
+        management_coverage = translate_management_coverage(
+            region=self._queried_region(),
+            truncated=truncated,
+            window_complete=lookup_window.start <= window.start,
+        )
+
+        # Data events: the Athena stage when configured, not_configured when off.
+        data_events: list[ActivityEvent] = []
+        if athena_stage is None:
+            data_coverage = EventCoverage(status=CoverageStatus.NOT_CONFIGURED)
+        else:
+            data_events, data_coverage = self._collect_athena_data_events(window, *athena_stage)
+        events.extend(data_events)
+
+        window.ingestion_sources = ["cloudtrail:lookup_events"]
+        if athena_stage is not None:
+            window.ingestion_sources.append(ATHENA_INGESTION_SOURCE)
+        self._log.info(
+            "Activity collected: %d events (%d from the Athena stage) over %s..%s via %s",
+            len(events),
+            len(data_events),
+            window.start.isoformat(),
+            window.end.isoformat(),
+            window.ingestion_sources,
+        )
+        return ActivityLog(
+            window=window,
+            events=events,
+            usage=summarize_usage(events),
+            coverage=ActivityCoverage(management_events=management_coverage, data_events=data_coverage),
+        )
 
     def _provider_meta(self) -> dict[str, Any]:
         """Metadata block for the unified document."""
         account = self._ensure_account_context()
-        region = self._aws_config.region or (self._session.region_name if self._session else None)
         return {
             "account_id": account["account_id"],
-            "region": region,
+            "region": self._queried_region(),
             "collector_identity_arn": account["arn"],
         }
 
@@ -735,19 +784,44 @@ class AWSCollector(BaseCollector):
     # ---------------------------------------------------- CloudTrail internals
 
     def _resolve_window(self, days: int) -> ActivityWindow:
-        """Build the lookup window, validating the 90-day history limit."""
+        """Build the collection window, validating the 90-day lookup limit.
+
+        Without the Athena stage the bound stays 1..90 (``lookup_events``
+        reads only its own event history); with the stage configured
+        (:meth:`_athena_stage`), longer windows are legal — the lookup
+        side is clipped to its 90-day reach by :meth:`_lookup_window` and
+        the management-events coverage honestly reports ``partial``.
+        """
         if not isinstance(days, int) or isinstance(days, bool):
             raise CollectorConfigError(f"lookback_days must be an int; got {type(days).__name__}")
-        if not 1 <= days <= CLOUDTRAIL_MAX_LOOKBACK_DAYS:
+        if days < 1:
+            raise CollectorConfigError(f"lookback_days must be >= 1; got {days}.")
+        if days > CLOUDTRAIL_MAX_LOOKBACK_DAYS and self._athena_stage() is None:
             raise CollectorConfigError(
                 f"lookback_days must be within 1..{CLOUDTRAIL_MAX_LOOKBACK_DAYS} "
-                f"(CloudTrail lookup_events history limit); got {days}. For longer "
-                "windows, read CloudTrail deliveries from S3 instead (planned)."
+                f"(CloudTrail lookup_events history limit); got {days}. Configure "
+                "the Athena stage (athena_transport + athena_table) to collect "
+                "longer windows."
             )
         now = self._aws_config.clock()
         end = now - CLOUDTRAIL_INGESTION_LAG
         start = end - timedelta(days=days)
         return ActivityWindow(start=start, end=end, lookback_days=days)
+
+    def _lookup_window(self, window: ActivityWindow) -> ActivityWindow:
+        """Clip the requested window to ``lookup_events``' 90-day reach.
+
+        CloudTrail's per-region event history only reaches back 90 days,
+        so an Athena-extended window (> 90 days) is still queried on the
+        lookup side for its last 90 days; the management-events coverage
+        then honestly reports ``partial`` (``window_complete`` unset),
+        because the far end of the requested window was never reachable
+        through this API. Windows within the limit pass through unchanged.
+        """
+        earliest = window.end - timedelta(days=CLOUDTRAIL_MAX_LOOKBACK_DAYS)
+        if window.start >= earliest:
+            return window
+        return ActivityWindow(start=earliest, end=window.end, lookback_days=CLOUDTRAIL_MAX_LOOKBACK_DAYS)
 
     def _fetch_lookup_events(self, window: ActivityWindow) -> tuple[list[dict[str, Any]], bool]:
         """Page through ``lookup_events`` for the window.
@@ -837,5 +911,153 @@ class AWSCollector(BaseCollector):
         )
 
     def _resolve_principal(self, parsed: dict[str, Any], fallback: str | None) -> PrincipalRef:
-        """Thin delegate to :func:`_resolve_cloudtrail_principal` (shared logic)."""
+        """Thin delegate to the shared resolver (``cloudtrail_shared``)."""
         return _resolve_cloudtrail_principal(parsed, fallback)
+
+    # ------------------------------------------- Athena data-event stage (8.4)
+
+    def _athena_stage(self) -> tuple[CloudTrailAthenaConfig, CloudTrailTableSpec] | None:
+        """The configured Athena data-event stage, or ``None`` when off.
+
+        Config validation guarantees both fields are set together; this is
+        the single place that decides whether the stage runs.
+        """
+        transport = self._aws_config.athena_transport
+        table = self._aws_config.athena_table
+        if transport is None or table is None:
+            return None
+        return transport, table
+
+    def _queried_region(self) -> str | None:
+        """The region this collector queries (``None`` when unresolvable)."""
+        return self._aws_config.region or (self._session.region_name if self._session else None)
+
+    def _fetch_trail_selector_evidence(self) -> list[TrailSelectorEvidence] | None:
+        """Read the trail settings that ground the data-events coverage.
+
+        Three read-only calls per trail, merged into the mapping the
+        coverage layer expects: ``describe_trails`` (the base entry —
+        shadow/deleted trails are excluded from the listing: they record
+        nothing and cannot make the data side "unknown"),
+        ``get_trail_status`` (``IsLogging``; plus ``TimeLoggingStarted``
+        as the fail-closed stand-in for a creation timestamp — the
+        classic CloudTrail API surface exposes no trail creation time,
+        and when logging *began* is the sharper question anyway: a trail
+        that only started logging mid-window never certifies a window
+        older than its first log line), and ``get_event_selectors`` (the
+        selector evidence itself, normalized from the flat advanced wire
+        form by :func:`_normalize_event_selector_response`).
+
+        A trail whose status could not be read is recorded with
+        ``selectors=None`` — an unreadable trail never certifies anything
+        and never proves "no data events" either (fail-closed).
+        ``None`` is returned only when the trail list itself was
+        unreadable.
+        """
+        try:
+            response = self._call_api("describe_trails", "cloudtrail", includeShadowTrails=False)
+        except CollectorError as exc:
+            self._log.warning(
+                "describe_trails failed (%s: %s) — data-event coverage is unknown",
+                type(exc).__name__,
+                exc,
+            )
+            return None
+        trail_list = response.get("trailList")
+        if not isinstance(trail_list, list):
+            self._log.warning(
+                "Malformed describe_trails response (no readable trailList) — data-event coverage is unknown"
+            )
+            return None
+        evidence: list[TrailSelectorEvidence] = []
+        for trail in trail_list:
+            if not isinstance(trail, dict):
+                continue
+            name = trail.get("Name")
+            if not isinstance(name, str) or not name:
+                self._log.warning("Trail entry without a readable Name — its selectors count as unreadable")
+                evidence.append(TrailSelectorEvidence(trail=trail, selectors=None))
+                continue
+            try:
+                status = self._call_api("get_trail_status", "cloudtrail", Name=name)
+            except CollectorError as exc:
+                self._log.warning(
+                    "get_trail_status failed for trail %r (%s: %s) — the trail counts as unreadable",
+                    name,
+                    type(exc).__name__,
+                    exc,
+                )
+                evidence.append(TrailSelectorEvidence(trail=trail, selectors=None))
+                continue
+            enriched = dict(trail)
+            if isinstance(status, dict):
+                enriched["IsLogging"] = status.get("IsLogging")
+                started = _coerce_trail_started(status.get("StartLoggingTime"))
+                if started is None:
+                    started = _coerce_trail_started(status.get("TimeLoggingStarted"))
+                if started is not None:
+                    enriched["CreateTimestamp"] = started
+            try:
+                raw_selectors = self._call_api("get_event_selectors", "cloudtrail", TrailName=name)
+            except CollectorError as exc:
+                self._log.warning(
+                    "get_event_selectors failed for trail %r (%s: %s) — its data "
+                    "events cannot be reasoned about",
+                    name,
+                    type(exc).__name__,
+                    exc,
+                )
+                selectors = None
+            else:
+                selectors = _normalize_event_selector_response(raw_selectors)
+            evidence.append(TrailSelectorEvidence(trail=enriched, selectors=selectors))
+        return evidence
+
+    def _collect_athena_data_events(
+        self,
+        window: ActivityWindow,
+        transport: CloudTrailAthenaConfig,
+        table: CloudTrailTableSpec,
+    ) -> tuple[list[ActivityEvent], EventCoverage]:
+        """Run the S3/Athena data-event stage for ``window`` (fail-closed).
+
+        Trail settings are the coverage evidence; the ingestion stage
+        provides the events. Three honest outcomes:
+
+        * proven "no trail records data events" — the paid record query
+          is skipped (the table is fed by these trails' deliveries, so it
+          cannot hold data events) and the data side answers
+          ``not_configured``;
+        * the record query fails — ``unavailable``, no data events, and
+          the lookup events stay unaffected;
+        * otherwise the trail-selector evidence is translated into the
+          coverage (``unknown`` included: an unreadable trail list never
+          certifies, and never proves "no data events" either).
+        """
+        evidence = self._fetch_trail_selector_evidence()
+        if data_events_configured(evidence) is False:
+            self._log.info(
+                "No CloudTrail trail verifiably records data events — the Athena "
+                "record query is skipped and the data side reports not_configured"
+            )
+            return [], EventCoverage(status=CoverageStatus.NOT_CONFIGURED)
+        if self._athena_client is None:
+            self._athena_client = CloudTrailAthenaClient(transport)
+        try:
+            result = ingest_athena_events(self._athena_client, table, window)
+        except CollectorError as exc:
+            self._log.warning(
+                "Athena data-event stage failed (%s: %s) — data coverage is "
+                "unavailable; the lookup events are unaffected",
+                type(exc).__name__,
+                exc,
+            )
+            return [], EventCoverage(status=CoverageStatus.UNAVAILABLE)
+        coverage = translate_data_event_coverage(evidence, window, window_verified=result.window_verified)
+        self._log.info(
+            "Athena data events: %d ingested (window verified=%s, %d bytes scanned)",
+            len(result.events),
+            result.window_verified,
+            result.data_scanned_bytes or 0,
+        )
+        return result.events, coverage
