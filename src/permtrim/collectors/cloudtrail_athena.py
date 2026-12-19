@@ -115,7 +115,7 @@ from ..errors import (
     CollectorOperationError,
     ThrottlingError,
 )
-from .aws_collector import _AUTH_ERROR_CODES, _THROTTLE_CODES
+from .cloudtrail_shared import _AUTH_ERROR_CODES, _THROTTLE_CODES
 
 __all__ = [
     "ATHENA_MAX_PAGE_SIZE",
@@ -139,10 +139,10 @@ ATHENA_MAX_ATTEMPTS = 8
 """Total attempts per call for botocore adaptive retries."""
 
 ATHENA_AUTH_ERROR_CODES = _AUTH_ERROR_CODES | {"AccessDeniedException"}
-"""Access-denied code family (aws_collector's, plus Athena's own exception)."""
+"""Access-denied code family (cloudtrail_shared's, plus Athena's own exception)."""
 
 ATHENA_THROTTLE_CODES = _THROTTLE_CODES | {"TooManyRequestsException"}
-"""Throttling code family (aws_collector's, plus Athena's own exception)."""
+"""Throttling code family (cloudtrail_shared's, plus Athena's own exception)."""
 
 
 def _utcnow() -> datetime:
@@ -414,7 +414,7 @@ class CloudTrailAthenaClient:
     def _translate_client_error(exc: ClientError, operation: str) -> CollectorError:
         """Map a ``ClientError`` onto the provider-neutral hierarchy.
 
-        Uses the same code families as :mod:`permtrim.collectors.aws_collector`
+        Uses the same code families as :mod:`permtrim.collectors.cloudtrail_shared`
         (imported, not duplicated), extended with Athena's own
         ``AccessDeniedException`` / ``TooManyRequestsException`` forms.
         """
@@ -547,16 +547,23 @@ class CloudTrailAthenaClient:
             if sleep_for > 0:
                 self._config.sleep(sleep_for)
 
-    def fetch_results(self, query_id: str) -> tuple[list[str], list[list[str | None]]]:
+    def fetch_results(
+        self, query_id: str, *, header: bool = True
+    ) -> tuple[list[str], list[list[str | None]]]:
         """Page through the finished result set of a SUCCEEDED query.
 
         ``GetQueryResults`` is followed through ``NextToken`` with
-        ``MaxResults = config.page_size``. Athena returns the column names
-        as the first row of the first page — that header row is dropped;
-        NULL cells (a ``Datum`` without ``VarCharValue``) become ``None``.
+        ``MaxResults = config.page_size``. For SELECT statements Athena
+        prepends the column names as the first row of the first page — that
+        header row is dropped. Non-SELECT statements (the UTILITY family —
+        ``SHOW PARTITIONS``, ``DESCRIBE``, ...) do NOT prepend it: their first
+        row is data, so callers reading such results must pass
+        ``header=False`` or the first data row is silently lost.
 
         Args:
             query_id: The ``QueryExecutionId`` of a SUCCEEDED query.
+            header: Drop the SELECT header row (default). Pass ``False`` for
+                UTILITY statements, whose result sets carry no header row.
 
         Raises:
             CollectorOperationError: malformed result set (no column info).
@@ -590,8 +597,8 @@ class CloudTrailAthenaClient:
                     )
                 columns = [str(column.get("Name")) for column in column_info]
             for index, raw_row in enumerate(cast(list[dict[str, Any]], result_set.get("Rows") or [])):
-                if first_page and index == 0:
-                    continue  # header row (column names) — dropped
+                if first_page and index == 0 and header:
+                    continue  # SELECT header row (column names) — dropped
                 cells = cast(list[dict[str, Any]], raw_row.get("Data") or [])
                 rows.append([cast("str | None", cell.get("VarCharValue")) for cell in cells])
             first_page = False
@@ -601,7 +608,7 @@ class CloudTrailAthenaClient:
 
     # ------------------------------------------------------------- composed API
 
-    def execute_query(self, sql: str) -> AthenaQueryResult:
+    def execute_query(self, sql: str, *, header: bool = True) -> AthenaQueryResult:
         """Run the full lifecycle — submit, wait, fetch — and return a typed result.
 
         Composes :meth:`start_query`, :meth:`wait_for_query` and
@@ -610,6 +617,9 @@ class CloudTrailAthenaClient:
 
         Args:
             sql: The SQL to execute, unchanged (blank SQL is refused).
+            header: Whether the result set starts with the SELECT header row
+                (see :meth:`fetch_results` — pass ``False`` for UTILITY
+                statements such as ``SHOW PARTITIONS``).
 
         Raises:
             Everything the three stages can raise: blank SQL
@@ -623,7 +633,7 @@ class CloudTrailAthenaClient:
         """
         query_id = self.start_query(sql)
         execution = self.wait_for_query(query_id)
-        columns, rows = self.fetch_results(query_id)
+        columns, rows = self.fetch_results(query_id, header=header)
         statistics = cast(dict[str, Any], execution.get("Statistics") or {})
         status = cast(dict[str, Any], execution.get("Status") or {})
         result = AthenaQueryResult(
